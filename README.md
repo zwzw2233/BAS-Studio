@@ -2,14 +2,21 @@
 
 BAS Studio 是一款在浏览器中运行的 B 站高级弹幕编辑器。用图层、时间轴和关键帧制作动画，实时预览并导出 BAS 代码。
 
-## 下载 v0.1.0
-
-**[下载离线编辑器（HTML）](https://github.com/zwzw2233/BAS-Studio/raw/refs/heads/main/BAS-Studio.html)** · [下载独立项目（ZIP，含源码和测试）](https://github.com/zwzw2233/BAS-Studio/raw/refs/heads/main/downloads/BAS-Studio-v0.1.0.zip)
-
 ## 快速开始
 
-1. 用 Chrome 或 Edge 打开下载的 **`BAS-Studio.html`** 即可离线使用，无需安装。若下载了 ZIP，请先解压。
-2. 拖动时间轴查看内置的两行文字演示。选择「文件 → 新建工程」从空白开始。
+**前置条件**：请确保你的电脑安装了[Node.js](https://nodejs.org/)
+
+运行以下命令以安装http-server：
+```bash
+npm i -g http-server
+```
+
+1. 前往[release](https://github.com/zwzw2233/BAS-Studio/releases)下载最新版构建包
+2. 解压文件后在终端运行
+```bash
+cd 替换成解压路径 && http-server
+```
+2. 进入编辑器后可选择「文件 → 新建工程」从空白开始。
 3. 点击「新建弹幕」，添加文本图层。打开位置属性的码表，移动时间指针后拖动画面里的文字，按空格预览。
 4. 用 **Ctrl+S** 下载工程备份。要在 B 站使用弹幕，请到「代码」页复制 BAS 代码和出现时间。
 
@@ -66,7 +73,7 @@ BAS Studio 是一款在浏览器中运行的 B 站高级弹幕编辑器。用图
 
 ## 本地开发
 
-在仓库根目录使用 Node.js 24 和 npm。开发入口是 `index.html`，离线入口是 `BAS-Studio.html`。
+在仓库根目录使用 Node.js 24 和 npm。
 
 ```bash
 npm ci
@@ -82,7 +89,7 @@ npm run test:e2e
 ```
 
 - 单元测试使用 jsdom 和项目内的 BAS 引擎，包含随机生成的测试工程。可设置环境变量 `FUZZ_N` 调整数量。
-- 构建会执行 TypeScript 类型检查，生成 `dist/index.html`，并更新根目录的 `BAS-Studio.html`。修改源码后请重新构建。
+- 构建会执行 TypeScript 类型检查，生成 `dist/`目录。
 - 端到端测试使用本机的 Edge 或 Chrome 打开构建好的离线文件。若找不到浏览器，可将环境变量 `BAS_BROWSER` 设为浏览器可执行文件路径。
 
 ### 文件结构
