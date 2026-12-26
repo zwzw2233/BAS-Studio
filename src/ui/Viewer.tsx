@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   PreviewEngine,
-  engineAvailable,
   enginePre,
   engineTextBox,
   measureLayers,
+  type IDm,
   type LayerGeom,
   type MeasureTarget,
   type Pt,
@@ -102,8 +102,7 @@ interface DragState {
 
 interface Entry {
   dm: Danmaku;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pre: any;
+  pre: IDm;
   stime: number;
 }
 
@@ -189,7 +188,7 @@ export function Viewer() {
 
   // ---- 引擎 ----
   useEffect(() => {
-    if (!hostRef.current || !engineAvailable()) return;
+    if (!hostRef.current) return;
     const e = new PreviewEngine(hostRef.current);
     e.clock = () => getState().time;
     engineRef.current = e;
@@ -209,8 +208,9 @@ export function Viewer() {
         const t = getState().time;
         const targets: MeasureTarget[] = [];
         for (const en of entriesRef.current.list) {
-          if (t < en.dm.start || t >= en.dm.start + en.pre.duration * 1000) continue;
-          for (const l of en.dm.layers) if (l.enabled) targets.push({ key: l.id, dmid: en.pre.dmid, name: l.name });
+          if (t < en.dm.start || t >= en.dm.start + (en.pre.duration ?? 0) * 1000) continue;
+          const dmid = en.pre.dmid ?? '';
+          for (const l of en.dm.layers) if (l.enabled) targets.push({ key: l.id, dmid, name: l.name });
         }
         const g = measureLayers(stage, targets);
         lastGeoms = g;
@@ -220,7 +220,7 @@ export function Viewer() {
     });
   };
 
-  const last = useRef({ entries: null as unknown, playing: false, w: 0, h: 0, playPerf: 0, playT: 0 });
+  const last = useRef({ entries: null as unknown, playing: false, w: 0, h: 0 });
   useEffect(() => {
     const e = engineRef.current;
     if (!e || size.w === 0) return;
@@ -230,17 +230,11 @@ export function Viewer() {
       e.setDanmakus(entries.list);
       L.entries = entries;
     }
-    const resized = L.w !== size.w || L.h !== size.h;
     L.w = size.w;
     L.h = size.h;
     if (playing) {
-      const expected = L.playT + (performance.now() - L.playPerf);
-      if (!L.playing || reloaded || resized || Math.abs(expected - time) > 150) {
-        e.play(time);
-        L.playPerf = performance.now();
-        L.playT = time;
-      }
       if (!L.playing) setGeoms(new Map());
+      e.renderAt(time);
     } else {
       if (L.playing) e.pause();
       e.seek(time);
@@ -500,7 +494,7 @@ export function Viewer() {
     }
   }
 
-  const showing = entries.list.filter((en) => time >= en.dm.start && time < en.dm.start + en.pre.duration * 1000).length;
+  const showing = entries.list.filter((en) => time >= en.dm.start && time < en.dm.start + (en.pre.duration ?? 0) * 1000).length;
 
   return (
     <div className="panel viewer">
@@ -571,7 +565,6 @@ export function Viewer() {
             </div>
           )}
           {entries.errors.length > 0 && <div className="engine-error">引擎解析失败：{entries.errors.join('；')}</div>}
-          {!engineAvailable() && <div className="engine-error">没有找到官方 bas.js，无法预览</div>}
         </div>
       </div>
       <div className="viewer-foot">

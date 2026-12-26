@@ -148,17 +148,6 @@ textarea {
   margin-right: 10px;
   white-space: nowrap;
 }
-.brand-mark {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  background: linear-gradient(135deg, var(--accent), var(--pink));
-  display: grid;
-  place-items: center;
-  font-size: 11px;
-  color: #fff;
-  font-weight: 800;
-}
 .proj-name {
   background: transparent;
   border: 1px solid transparent;

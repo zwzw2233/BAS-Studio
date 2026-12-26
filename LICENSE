@@ -1,15 +1,6 @@
-# 第三方组件说明
+MIT License
 
-## BAS 预览引擎
-
-`vendor/bas.js` 取自 B 站 BAS 实验室，用于解析和预览弹幕。随附文件中未找到该引擎的独立授权声明。以下 MIT 许可仅适用于列出的组件。
-
-## MIT License
-
-- jQuery 3.2.1 — Copyright JS Foundation and other contributors, https://jquery.org/license/
-- React, React DOM, Scheduler — Copyright (c) Meta Platforms, Inc. and affiliates.
-- Immer — Copyright (c) 2017 Michel Weststrate
-- Zustand — Copyright (c) 2019 Paul Henschel
+Copyright (c) 2026 zwzw2233
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

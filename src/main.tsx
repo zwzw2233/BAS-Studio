@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
+import { createCssPreview } from './bas/engine';
 import * as actions from './store/actions';
 import { compiledFor } from './store/compiled';
 import { apply, getState, replaceProject, setState, undo, redo } from './store/store';
@@ -19,6 +20,7 @@ import './styles.css';
   redo,
   actions,
   compiledFor,
+  createCssPreview,
   /** 全部图层（跨弹幕） */
   layers: () => allLayers(getState().project),
   /** 按名字找图层（第一个匹配） */

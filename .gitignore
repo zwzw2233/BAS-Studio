@@ -1,35 +1,43 @@
-# 只跟踪仓库需要的文件，避免误提交本地工程、素材、缓存和构建目录。
-/*
-!/.gitignore
-!/README.md
-!/THIRD_PARTY_NOTICES.md
-!/BAS-Studio.html
-!/index.html
-!/package.json
-!/package-lock.json
-!/tsconfig.json
-!/vite.config.ts
-!/src/
-!/tests/
-!/vendor/
-!/scripts/
-/src/**
-!/src/**/
-!/src/**/*.ts
-!/src/**/*.tsx
-!/src/**/*.css
-/tests/**
-!/tests/**/
-!/tests/**/*.ts
-/vendor/*
-!/vendor/bas.js
-!/vendor/jquery.min.js
-/scripts/*
-!/scripts/e2e.mjs
-
+# Dependencies
 node_modules/
+
+# Build outputs
 dist/
-.env*
+dist-ssr/
+*.local
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Test & coverage outputs
+coverage/
+test-results/
+
+# Editor & IDE
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Project working files / exports
 *.basproj*
 *.bas
 *.bas.txt

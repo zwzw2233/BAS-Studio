@@ -1,38 +1,16 @@
 /**
- * 在 jsdom 中加载官方 bas.js，用引擎自己的解析器与 pretreatDanmaku 解释代码，
+ * 使用内置自研 BAS 引擎（src/bas/bas-engine/）的解析器与 prepareDanmaku 解释代码，
  * 再按 CSS 动画规则（fill-mode: forwards、列表靠后者优先、0% 关键帧缺省取底层值）
  * 推算任意时刻的属性值。这样测试比对的是"引擎会怎么理解这段代码"。
  */
-import { readFileSync } from 'node:fs';
-import { resolve, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { JSDOM } from 'jsdom';
+import { parseBas, type IDm } from '../../src/bas/bas-engine/parser';
+import prepareDanmaku from '../../src/bas/bas-engine/preprocess';
+import basUtils from '../../src/bas/bas-engine/utils';
 import { evalEasing, parseCssEasing } from '../../src/model/easing';
 import { lerpColor } from '../../src/model/evaluate';
 
-const vendorDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../vendor');
-
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
-
-let bas: Any = null;
-
-function engine(): Any {
-  if (bas) return bas;
-  const dom = new JSDOM('<!doctype html><html><head></head><body><div id="c"></div></body></html>', {
-    runScripts: 'outside-only',
-  });
-  const w = dom.window as Any;
-  w.Worker = function () {};
-  w.console.warn = () => {};
-  w.console.log = () => {};
-  w.console.error = () => {};
-  w.eval(readFileSync(resolve(vendorDir, 'jquery.min.js'), 'utf8'));
-  w.eval(readFileSync(resolve(vendorDir, 'bas.js'), 'utf8'));
-  bas = new w.BasDanmaku({ container: w.document.getElementById('c'), timeSyncFunc: () => 0 });
-  bas.workerDisabled = true;
-  return bas;
-}
 
 export interface EngineDm {
   defs: Any[];
@@ -42,20 +20,33 @@ export interface EngineDm {
 }
 
 export function engineParse(code: string): { ok: true; dm: EngineDm } | { ok: false; error: string } {
-  const b = engine();
-  let out: Any = null;
-  b.parse({
-    danmaku: { text: code },
-    success: (d: Any) => (out = { ok: true, dm: d }),
-    error: (e: string) => (out = { ok: false, error: e }),
-  });
-  if (!out) return { ok: false, error: 'no result' };
-  if (!out.ok) return out;
-  const dm = out.dm;
-  dm.dmid = 't1';
-  dm.stime = 0;
-  b.pretreatDanmaku(dm);
-  return { ok: true, dm };
+  const warn = console.warn;
+  const log = console.log;
+  const err = console.error;
+  console.warn = () => {};
+  console.log = () => {};
+  console.error = () => {};
+  try {
+    const parsed = parseBas(code);
+    const dm: IDm = {
+      dmid: 't1',
+      stime: 0,
+      text: code,
+      defs: parsed.defs,
+      sets: parsed.sets,
+    };
+    prepareDanmaku(dm);
+    return {
+      ok: true,
+      dm: dm as EngineDm,
+    };
+  } catch (e) {
+    return { ok: false, error: String((e as { message?: string })?.message ?? e) };
+  } finally {
+    console.warn = warn;
+    console.log = log;
+    console.error = err;
+  }
 }
 
 const num = (v: Any): number => (v && typeof v === 'object' && 'value' in v ? Number(v.value) : Number(v));
@@ -177,13 +168,5 @@ export function simulate(dm: EngineDm, name: string, tMs: number): SimState {
 
 /** 与引擎相同的 content 转义（htmlEncode(s, false, true)） */
 export function engineEncode(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#x27;')
-    .replace(/\//g, '&#x2f;')
-    .replace(/ /g, '&nbsp;')
-    .replace(/\n/g, '<br>');
+  return basUtils.htmlEncode(s, false, true);
 }

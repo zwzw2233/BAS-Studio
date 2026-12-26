@@ -200,7 +200,7 @@ export function CodePanel() {
       </div>
       {(diags.length > 0 || !parsed.ok) && (
         <div className="diags">
-          {!parsed.ok && <div className="diag error">官方引擎解析失败：{parsed.error.message}</div>}
+          {!parsed.ok && <div className="diag error">BAS 引擎解析失败：{parsed.error.message}</div>}
           {diags.map((d, i) => (
             <div
               key={i}

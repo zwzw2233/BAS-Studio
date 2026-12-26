@@ -1,17 +1,19 @@
 /**
- * 官方 bas.js（window.BasDanmaku）的薄封装。
- * - 解析走同步路径（workerDisabled），这样能拿到错误信息并立即反馈
- * - 预览：整个工程作为一条 stime=0 的弹幕；暂停 + seek 即可显示任意时刻的画面
+ * 内置自研 BAS 渲染引擎封装（与 bas-editor 同源的纯 TypeScript 实现，不依赖外部 bas.js / jQuery）。
+ * - 解析与预处理：bas-engine/parser + bas-engine/preprocess（纯同步、无 DOM 依赖）
+ * - 预览渲染：默认使用确定性精确求解渲染器 BasSolvedStageRenderer（solver 模式），
+ *   同时完整保留原生 CSS 动画引擎 BasDanmakuEngine（css 模式）
  */
+import { BasDanmakuEngine } from './bas-engine/BasDanmakuEngine';
+import { BasSolvedStageRenderer } from './bas-engine/BasSolvedRenderer';
+import { parseBas as parseBasCore, type IDm } from './bas-engine/parser';
+import prepareDanmaku from './bas-engine/preprocess';
+import basUtils from './bas-engine/utils';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type Any = any;
+export { BasDanmakuEngine, BasSolvedStageRenderer, prepareDanmaku, basUtils };
+export type { IDm };
 
-declare global {
-  interface Window {
-    BasDanmaku?: Any;
-  }
-}
+export type RenderEngineMode = 'solver' | 'css';
 
 export interface ParseError {
   message: string;
@@ -19,26 +21,10 @@ export interface ParseError {
   col?: number;
 }
 
-export type ParseResult = { ok: true; dm: Any } | { ok: false; error: ParseError };
-
-function ctor(): Any {
-  const C = window.BasDanmaku;
-  if (!C) throw new Error('BAS 引擎（bas.js）未加载');
-  return C;
-}
+export type ParseResult = { ok: true; dm: IDm } | { ok: false; error: ParseError };
 
 export function engineAvailable(): boolean {
-  return typeof window !== 'undefined' && !!window.BasDanmaku;
-}
-
-let parserInst: Any = null;
-function parser(): Any {
-  if (!parserInst) {
-    const C = ctor();
-    parserInst = new C({ container: document.createElement('div'), timeSyncFunc: () => 0 });
-    parserInst.workerDisabled = true;
-  }
-  return parserInst;
+  return true;
 }
 
 export function describeParseError(raw: unknown): ParseError {
@@ -61,123 +47,166 @@ export function describeParseError(raw: unknown): ParseError {
 
 /** 同步解析 BAS 代码（得到引擎内部的 defs / sets 结构） */
 export function parseBas(code: string): ParseResult {
-  const b = parser();
-  let out: ParseResult | null = null;
   const warn = console.warn;
   const err = console.error;
+  const log = console.log;
   console.warn = () => {};
   console.error = () => {};
+  console.log = () => {};
   try {
-    b.parse({
-      danmaku: { text: code },
-      success: (d: Any) => (out = { ok: true, dm: d }),
-      error: (e: Any) => (out = { ok: false, error: describeParseError(e) }),
-    });
+    const parsed = parseBasCore(code);
+    const dm: IDm = {
+      defs: parsed.defs,
+      sets: parsed.sets,
+      text: code,
+      stime: 0,
+    };
+    return { ok: true, dm };
   } catch (e) {
-    out = { ok: false, error: describeParseError(e) };
+    return { ok: false, error: describeParseError(e) };
   } finally {
     console.warn = warn;
     console.error = err;
+    console.log = log;
   }
-  return out ?? { ok: false, error: { message: '解析失败' } };
 }
 
 /** 对解析结果做引擎的预处理（得到每个对象的动画段 def2set 与总时长） */
-export function pretreat(dm: Any): Any {
-  const copy = { ...dm, dmid: 'pre', stime: 0 };
-  parser().pretreatDanmaku(copy);
+export function pretreat(dm: IDm): IDm {
+  const copy: IDm = { ...basUtils.deepClone(dm), dmid: 'pre', stime: 0 };
+  prepareDanmaku(copy);
   return copy;
 }
 
 let preSeq = 0;
-const preCache = new WeakMap<object, Any>();
+const preCache = new WeakMap<object, IDm>();
 
 /**
- * 解析结果 → 引擎可直接放进 dmList 的弹幕（带 dmid、def2set、duration）。
- * 按解析结果缓存：没改动的弹幕不用重复预处理。stime 由调用方设置。
+ * 解析结果 → 引擎可直接放进弹幕列表的数据（带 dmid、def2set、duration）。
+ * 按解析结果缓存：没改动的弹幕不用重复预处理。stime 由调用方在载入时设置。
  */
-export function enginePre(parsedDm: Any): Any {
+export function enginePre(parsedDm: IDm): IDm {
   let pre = preCache.get(parsedDm);
   if (!pre) {
     preSeq += 1;
-    pre = { ...parsedDm, dmid: 'v' + preSeq, stime: 0 };
-    parser().pretreatDanmaku(pre);
+    pre = { ...basUtils.deepClone(parsedDm), dmid: 'v' + preSeq, stime: 0 };
+    prepareDanmaku(pre);
     preCache.set(parsedDm, pre);
   }
   return pre;
 }
 
 export class PreviewEngine {
-  private bas: Any;
-  private loaded = false;
-  /** 当前时间（毫秒），供引擎的 timeSyncFunc 使用 */
+  private solved: BasSolvedStageRenderer | null = null;
+  private cssEngine: BasDanmakuEngine | null = null;
+  private dms: IDm[] = [];
+  private isPaused = true;
+  readonly mode: RenderEngineMode;
+  /** 当前时间（毫秒），供 CSS 引擎的 timeSyncFunc 使用 */
   clock: () => number = () => 0;
 
-  constructor(readonly container: HTMLElement) {
-    const C = ctor();
-    const bas = new C({ container, timeSyncFunc: () => this.clock() });
-    bas.workerDisabled = true;
-    bas.pause();
-    // 给每条画出来的弹幕外层打上 data-dmid：不同弹幕里可以有同名对象，测量时按弹幕定位
-    const orig = bas.drawDanmaku;
-    bas.drawDanmaku = function (e: Any, t: Any) {
-      if (e === undefined || Array.isArray(e)) return orig.call(this, e, t);
-      const before = bas.wrap ? bas.wrap.lastElementChild : null;
-      orig.call(this, e, t);
-      const el = bas.wrap ? bas.wrap.lastElementChild : null;
-      if (el && el !== before) el.setAttribute('data-dmid', e.dmid);
-    };
-    this.bas = bas;
+  constructor(
+    readonly container: HTMLElement,
+    mode: RenderEngineMode = 'solver',
+  ) {
+    this.mode = mode;
+    if (mode === 'css') {
+      const engine = new BasDanmakuEngine({
+        container,
+        timeSyncFunc: () => this.clock(),
+      });
+      engine.init();
+      engine.pause();
+      this.cssEngine = engine;
+    } else {
+      this.solved = new BasSolvedStageRenderer({ container });
+    }
   }
 
   /**
-   * 载入多条弹幕。引擎只画当前时间正在显示的那些（stime < t < stime + duration），
+   * 载入多条弹幕。引擎只画当前时间正在显示的那些（stime <= t < stime + duration），
    * 出现时间靠后的放在后面 = 画在上层（与 B 站一致）。
    */
-  setDanmakus(list: { pre: Any; stime: number }[]) {
+  setDanmakus(list: { pre: IDm; stime: number }[]) {
     const sorted = [...list].sort((a, b) => a.stime - b.stime);
-    this.bas.dmList = sorted.map((x) => {
-      x.pre.stime = x.stime;
-      return x.pre;
-    });
-    this.bas.testDanmakus = [];
-    this.loaded = sorted.length > 0;
-    if (!this.loaded) this.bas.clear();
+    this.dms = sorted.map((x) => ({ ...x.pre, stime: x.stime }));
+    if (this.cssEngine) {
+      this.cssEngine.setDanmakus(this.dms);
+      if (!this.dms.length) this.cssEngine.clear();
+    } else if (this.solved && !this.dms.length) {
+      this.solved.clear();
+    }
   }
 
-  /** 跳到 ms 时刻（引擎只绘制 stime < t 的弹幕，所以加一点点偏移） */
-  seek(ms: number) {
-    if (!this.loaded) {
-      this.bas.clear();
+  private stageSize(): { w: number; h: number } {
+    return {
+      w: this.container.clientWidth || this.container.offsetWidth || 1,
+      h: this.container.clientHeight || this.container.offsetHeight || 1,
+    };
+  }
+
+  /** 渲染指定 ms 时刻的画面 */
+  renderAt(ms: number) {
+    if (!this.dms.length) {
+      this.solved?.clear();
+      this.cssEngine?.clear();
       return;
     }
-    this.bas.seek(Math.max(0, ms) / 1000 + 0.0001);
+    if (this.solved) {
+      const { w, h } = this.stageSize();
+      this.solved.renderFrame(this.dms, Math.max(0, ms) / 1000, w, h);
+    } else if (this.cssEngine) {
+      this.cssEngine.seek(Math.max(0, ms) / 1000 + 0.0001);
+    }
+  }
+
+  /** 跳到 ms 时刻 */
+  seek(ms: number) {
+    this.renderAt(ms);
   }
 
   play(ms: number) {
-    this.bas.pauseTime = ms;
-    this.seek(ms);
-    this.bas.play();
+    this.isPaused = false;
+    if (this.cssEngine) {
+      this.cssEngine.seek(Math.max(0, ms) / 1000 + 0.0001);
+      this.cssEngine.play();
+    } else {
+      this.renderAt(ms);
+    }
   }
 
   pause() {
-    if (!this.bas.paused) this.bas.pause();
+    this.isPaused = true;
+    if (this.cssEngine && !this.cssEngine.isPaused()) {
+      this.cssEngine.pause();
+    }
   }
 
   get paused(): boolean {
-    return !!this.bas.paused;
+    return this.cssEngine ? this.cssEngine.isPaused() : this.isPaused;
   }
 
   destroy() {
     try {
-      this.bas.pause();
-      this.bas.dmList = [];
-      this.bas.clear();
-      this.bas.wrap?.remove();
+      this.isPaused = true;
+      this.dms = [];
+      this.solved?.destroy();
+      this.solved = null;
+      this.cssEngine?.destroy();
+      this.cssEngine = null;
     } catch {
       /* 忽略 */
     }
   }
+}
+
+/** 创建原生 CSS @keyframes 模式预览实例（用于调试或与 solver 模式对照验证） */
+export function createCssPreview(container: HTMLElement, code: string, dmid = 'raw'): BasDanmakuEngine {
+  const engine = new BasDanmakuEngine({ container, timeSyncFunc: () => 0 });
+  engine.init();
+  engine.pause();
+  engine.setDanmakus([{ dmid, stime: 0, text: code }]);
+  return engine;
 }
 
 // ---------------------------------------------------------------------------
@@ -201,7 +230,7 @@ const MARK = 'position:absolute;width:0;height:0;margin:0;padding:0;border:0;poi
 export interface MeasureTarget {
   /** 结果里用的键（图层 id） */
   key: string;
-  /** 所在弹幕的 dmid（见 PreviewEngine 给外层打的 data-dmid） */
+  /** 所在弹幕的 dmid（见渲染器给外层打的 data-dmid） */
   dmid: string;
   /** BAS 对象名 */
   name: string;
@@ -272,15 +301,7 @@ export function measureLayers(stage: HTMLElement, targets: MeasureTarget[]): Map
 
 /** 与引擎相同的 content 转义（子级坐标系按转义后的字符串测量宽度） */
 export function engineEncode(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#x27;')
-    .replace(/\//g, '&#x2f;')
-    .replace(/ /g, '&nbsp;')
-    .replace(/\n/g, '<br>');
+  return basUtils.htmlEncode(s, false, true);
 }
 
 let measureCtx: CanvasRenderingContext2D | null = null;
@@ -288,7 +309,7 @@ let measureCtx: CanvasRenderingContext2D | null = null;
 export function engineTextBox(content: string, fontSizePx: number, bold: boolean, fontFamily: string): { w: number; h: number } {
   if (!measureCtx) measureCtx = document.createElement('canvas').getContext('2d');
   if (!measureCtx) return { w: fontSizePx, h: fontSizePx };
-  const fam = (fontFamily || 'SimHei').replace(/[&<>"'/:;]/g, '');
+  const fam = basUtils.htmlEncode(fontFamily || 'SimHei', true, false);
   measureCtx.font = (bold ? 'bold ' : '') + ' ' + fontSizePx + 'px ' + fam;
   return { w: measureCtx.measureText(engineEncode(content)).width, h: fontSizePx };
 }

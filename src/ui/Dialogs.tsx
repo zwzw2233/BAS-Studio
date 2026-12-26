@@ -85,7 +85,7 @@ export function ImportDialog({ initial, initialName }: { initial?: string; initi
       footer={
         <>
           <span className="muted" style={{ marginRight: 'auto', fontSize: 11 }}>
-            用官方引擎解析；模板 / let / 匿名实例都会展开成普通图层
+            用内置 BAS 引擎解析；模板 / let / 匿名实例都会展开成普通图层
           </span>
           <button className="btn solid" onClick={() => analyze()}>
             检查
@@ -293,7 +293,7 @@ export function HelpDialog() {
       </ul>
       <h3>注意</h3>
       <ul style={{ paddingLeft: 20, margin: '0 0 12px' }}>
-        <li>预览用的是官方实验室里的 bas.js（2020 版），和现在站内播放器可能有细微差别，发送前请在视频页测试。</li>
+        <li>预览使用的是内置自研 BAS 渲染引擎（按 B 站播放器语义实现），与站内播放器仍可能有细微差别，发送前请在视频页测试。</li>
         <li>只有文本图层能作父级；子级坐标是相对父级文字框的百分比，透明度、缩放、旋转会叠加父级，父级出点后子级一起消失。</li>
         <li>父级文字为空时（文字框宽度为 0）子级的 x 不起作用：画面里拖动这种子级会改为拖动父级，整组一起移动；空对象在画面上显示为一个小方块，可以点选。</li>
         <li>观众电脑上没有的字体会回退成默认字体。</li>

@@ -1,5 +1,5 @@
 import { compileDanmaku, type CompileResult } from '../bas/compile';
-import { engineAvailable, parseBas, type ParseResult } from '../bas/engine';
+import { parseBas, type ParseResult } from '../bas/engine';
 import type { Danmaku, ExportSettings, Project } from '../model/types';
 import { useStudio } from './store';
 
@@ -18,9 +18,7 @@ export function compiledFor(project: Project, dm: Danmaku): DmCompiled {
   const hit = cache.get(dm);
   if (hit && hit.exp === project.export) return hit.c;
   const result = compileDanmaku(project, dm);
-  const parsed: ParseResult = engineAvailable()
-    ? parseBas(result.code)
-    : { ok: false, error: { message: 'BAS 引擎未加载，无法预览' } };
+  const parsed: ParseResult = parseBas(result.code);
   const c = { result, parsed };
   cache.set(dm, { exp: project.export, c });
   return c;

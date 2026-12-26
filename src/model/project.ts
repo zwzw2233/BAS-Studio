@@ -90,7 +90,7 @@ export function createProject(name = '未命名工程'): Project {
     format: 'bas-studio-project',
     version: 2,
     name,
-    comp: { width: 1920, height: 1080, duration: 10000, fps: 30, background: '#1b1d22' },
+    comp: { width: 1920, height: 1080, duration: 10000, fps: 30, background: '#000000' },
     export: { pretty: true, comments: true, omitDefaults: true, bakeStep: 50, sizeLimitKB: 512 },
     video: { fileName: null },
     danmakus: [],

@@ -39,7 +39,6 @@ export function Toolbar() {
   return (
     <div className="topbar">
       <div className="brand">
-        <span className="brand-mark">B</span>
         BAS Studio
       </div>
       <input

@@ -1,5 +1,5 @@
 /**
- * 端到端检查：用本机 Edge/Chrome 打开构建好的 ../BAS-Studio.html（file://），
+ * 端到端检查：启动本地预览服务访问构建好的 dist/，
  * 1) 页面无报错，示例工程正常渲染
  * 2) 渲染保真：任意时刻引擎画出来的位置/透明度/颜色/文字，与编辑器模型的数值一致
  * 3) 基本交互：新建图层、画面拖动、撤销、播放、删除关键帧、导入代码
@@ -9,12 +9,15 @@
  */
 import { delayedPaths, labels } from '../tests/helpers/samples.ts';
 import { chromium } from 'playwright-core';
-import { existsSync, mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { preview } from 'vite';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const html = resolve(here, '../BAS-Studio.html');
+const rootDir = resolve(here, '..');
+const html = resolve(rootDir, 'dist/index.html');
 const candidates = [
   process.env.BAS_BROWSER,
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
@@ -42,7 +45,26 @@ const ok = (cond, msg) => {
   }
 };
 
+const tmpDir = mkdtempSync(join(tmpdir(), 'bas-studio-e2e-'));
+const server = await preview({
+  root: rootDir,
+  preview: { host: '127.0.0.1', port: 0, strictPort: false, open: false },
+  logLevel: 'silent',
+});
+const url = server.resolvedUrls?.local?.[0];
+if (!url) {
+  await server.close();
+  rmSync(tmpDir, { recursive: true, force: true });
+  console.error('无法启动本地预览服务');
+  process.exit(2);
+}
+
 const browser = await chromium.launch({ executablePath: exe, headless: true });
+const cleanup = async () => {
+  await browser.close().catch(() => {});
+  await server.close().catch(() => {});
+  rmSync(tmpDir, { recursive: true, force: true });
+};
 const page = await browser.newPage({ viewport: { width: 1600, height: 950 } });
 const errors = [];
 page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
@@ -59,12 +81,13 @@ await page.addInitScript(() => {
     window.__studio.setState({ expanded: window.__dmOpen() });
   };
 });
-await page.goto(pathToFileURL(html).href);
+await page.goto(url);
 await page.waitForFunction(() => window.__studio && document.querySelector('.stage'));
 const settle = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 40)))));
 
 console.log('1. 启动');
 await settle();
+ok(await page.evaluate(() => window.BasDanmaku === undefined && window.jQuery === undefined), '已彻底剥离外部 bas.js 和 jquery.min.js');
 ok(await page.evaluate(() => __studio.getState().project.name === '示例工程'), '不载入本地版草稿');
 ok((await page.evaluate(() => __studio.layers().length)) === 2, '示例工程已加载（2 个图层）');
 await page.evaluate(() => __studio.actions.setTime(1500));
@@ -365,8 +388,7 @@ const anchorOf = (name) =>
 
 console.log('6. SVG 导入与大图形性能');
 {
-  const svgPath = resolve(here, '../dist/e2e-test.svg');
-  const { writeFileSync } = await import('node:fs');
+  const svgPath = join(tmpDir, 'e2e-test.svg');
   writeFileSync(
     svgPath,
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><rect x="10" y="10" width="80" height="80" rx="10" fill="#fb7299"/><circle cx="150" cy="50" r="40" style="fill:rgb(0,161,214);stroke:#fff;stroke-width:3"/><path d="M0 100 L200 100" stroke="red"/></svg>`,
@@ -656,17 +678,14 @@ console.log('9. 导入空父级下依次显示的图形');
   await page.getByRole('button', { name: '导入为新工程' }).click();
   await settle();
   await page.evaluate(() => __studio.setState({ expanded: window.__dmOpen() }));
-  // 原代码直接交给引擎渲染，作为对照
+  // 原代码直接交给自研 CSS 动画引擎渲染，作为对照
   await page.evaluate((code) => {
     const stage = document.querySelector('.stage');
     const box = document.createElement('div');
     box.id = 'rawbox';
     box.style.cssText = `position:fixed;left:0;top:0;width:${stage.clientWidth}px;height:${stage.clientHeight}px;visibility:hidden;overflow:hidden`;
     document.body.appendChild(box);
-    window.__raw = new BasDanmaku({ container: box, timeSyncFunc: () => 0 });
-    window.__raw.workerDisabled = true;
-    window.__raw.add({ dm: { stime: 0, text: code, dmid: 'raw1' }, noRefresh: true });
-    window.__raw.pause();
+    window.__raw = __studio.createCssPreview(box, code, 'raw1');
   }, code);
   let mismatch = [];
   for (const t of [100, 300, 399, 401, 450, 499, 501, 650, 790, 810, 1500, 1990]) {
@@ -691,7 +710,10 @@ console.log('9. 导入空父级下依次显示的图形');
     for (const [n, a, b] of r) if (a !== b) mismatch.push(`${n}@${t}: 编辑器 ${a} / 原代码 ${b}`);
   }
   ok(mismatch.length === 0, '导入后每个对象的出现时刻、透明度与原代码一致' + (mismatch.length ? '：' + mismatch.slice(0, 5).join('；') : ''));
-  await page.evaluate(() => document.getElementById('rawbox').remove());
+  await page.evaluate(() => {
+    window.__raw?.destroy();
+    document.getElementById('rawbox').remove();
+  });
 
   // 拖动子级（父级文字为空）→ 改为拖动父级，整组一起动
   await page.evaluate(() => __studio.actions.setTime(600));
@@ -904,10 +926,7 @@ console.log('12. 显示前修改标签层级');
     box.id = 'rawbox';
     box.style.cssText = `position:fixed;left:0;top:0;width:${stage.clientWidth}px;height:${stage.clientHeight}px;visibility:hidden;overflow:hidden`;
     document.body.appendChild(box);
-    window.__raw = new BasDanmaku({ container: box, timeSyncFunc: () => 0 });
-    window.__raw.workerDisabled = true;
-    window.__raw.add({ dm: { stime: 0, text: code, dmid: 'raw2' }, noRefresh: true });
-    window.__raw.pause();
+    window.__raw = __studio.createCssPreview(box, code, 'raw2');
   }, code);
   const mismatch = [];
   const tops = [];
@@ -946,7 +965,10 @@ console.log('12. 显示前修改标签层级');
     mismatch.push(...r.diff.map((d) => `@${t} ${d}`));
     tops.push(r.top);
   }
-  await page.evaluate(() => document.getElementById('rawbox').remove());
+  await page.evaluate(() => {
+    window.__raw?.destroy();
+    document.getElementById('rawbox').remove();
+  });
   ok(mismatch.length === 0, '每个标签的 zIndex、透明度与原代码在引擎里一致' + (mismatch.length ? '：' + mismatch.slice(0, 4).join('；') : ''));
   ok(tops.every((n) => n === 'label1'), '画面中心最上层始终是 label1');
   const out = await page.evaluate(() => __studio.compiledFor(__studio.getState().project, __studio.getState().project.danmakus[0]).result.code);
@@ -1160,7 +1182,8 @@ console.log('15. 关键帧调时和固定标尺');
   ok((await times()) === '750,750,900,1000', '拖动收起图层的菱形同步移动多个属性');
 }
 
-mkdirSync(resolve(here, '../dist'), { recursive: true });
+const resultsDir = resolve(rootDir, 'test-results');
+mkdirSync(resultsDir, { recursive: true });
 
 await page.evaluate((proj) => {
   __studio.replaceProject(__studio.lib.normalizeProject(proj));
@@ -1170,10 +1193,10 @@ await page.evaluate((proj) => {
   __studio.setState({ selLayers: [a.id], expanded: { ...window.__dmOpen(), [a.id]: true }, viewStart: 0 });
 }, e2eProject);
 await settle();
-await page.screenshot({ path: resolve(here, '../dist/e2e-screenshot.png') });
-console.log('  截图：dist/e2e-screenshot.png');
+await page.screenshot({ path: resolve(resultsDir, 'e2e-screenshot.png') });
+console.log('  截图：test-results/e2e-screenshot.png');
 
 ok(errors.length === 0, '页面没有报错' + (errors.length ? '：' + errors.slice(0, 3).join(' | ') : ''));
-await browser.close();
+await cleanup();
 console.log(failed ? `\n${failed} 项失败` : '\n全部通过');
 process.exit(failed ? 1 : 0);
