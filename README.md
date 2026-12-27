@@ -2,25 +2,29 @@
 
 BAS Studio 是一款在浏览器中运行的 B 站高级弹幕编辑器。用图层、时间轴和关键帧制作动画，实时预览并导出 BAS 代码。
 
+**[在线使用 BAS Studio](https://zwzw2233.github.io/BAS-Studio/)** · [下载本地构建包](https://github.com/zwzw2233/BAS-Studio/releases)
+
 ## 快速开始
 
-**前置条件**：请确保你的电脑安装了[Node.js](https://nodejs.org/)
-
-运行以下命令以安装http-server：
-```bash
-npm i -g http-server
-```
-
-1. 前往[release](https://github.com/zwzw2233/BAS-Studio/releases)下载最新版构建包
-2. 解压文件后在终端运行
-```bash
-cd 替换成解压路径 && http-server
-```
-2. 进入编辑器后可选择「文件 → 新建工程」从空白开始。
+1. 打开[在线编辑器](https://zwzw2233.github.io/BAS-Studio/)，无需安装。首次使用时，按空格即可预览示例动画。
+2. 选择「文件 → 新建工程」从空白开始。
 3. 点击「新建弹幕」，添加文本图层。打开位置属性的码表，移动时间指针后拖动画面里的文字，按空格预览。
 4. 用 **Ctrl+S** 下载工程备份。要在 B 站使用弹幕，请到「代码」页复制 BAS 代码和出现时间。
 
-浏览器会在本地自动保存草稿。更换浏览器、移动 HTML 文件或清除浏览器数据后，可能需要通过「文件 → 打开工程文件」恢复备份。参考视频需另行载入。
+草稿自动保存在当前浏览器中。在线版、本地服务和旧版 HTML 的草稿相互独立。切换版本前，请按 **Ctrl+S** 导出 `.basproj.json`，再在新版按 **Ctrl+O** 打开。参考视频需重新载入。
+
+### 在本机运行发布包
+
+1. 在 [Releases](https://github.com/zwzw2233/BAS-Studio/releases) 中下载所选版本的 `BAS-Studio-*.zip` 并解压。GitHub 自动生成的 `Source code` 压缩包用于开发。
+2. 安装 [Node.js](https://nodejs.org/)，在解压后包含 `index.html` 的目录打开终端，运行以下命令。
+
+   ```bash
+   npx http-server . -a 127.0.0.1 -p 8080 -c-1
+   ```
+
+3. 保持终端运行，访问 [http://127.0.0.1:8080/](http://127.0.0.1:8080/)。结束时在终端按 **Ctrl+C**。
+
+新版需要通过 HTTP 加载多个脚本。直接双击 `index.html` 可能导致页面空白。首次使用 `npx` 下载 `http-server` 时需要联网。
 
 ## 编辑与导出
 
@@ -73,11 +77,11 @@ cd 替换成解压路径 && http-server
 
 ## 本地开发
 
-在仓库根目录使用 Node.js 24 和 npm。
+使用 Node.js 24 和 npm。首次启动或依赖更新后，在仓库根目录执行以下命令。之后只需运行第二条命令。
 
 ```bash
 npm ci
-npm run dev
+npm run dev -- --open
 ```
 
 ### 测试与构建
@@ -89,8 +93,13 @@ npm run test:e2e
 ```
 
 - 单元测试使用 jsdom 和项目内的 BAS 引擎，包含随机生成的测试工程。可设置环境变量 `FUZZ_N` 调整数量。
-- 构建会执行 TypeScript 类型检查，生成 `dist/`目录。
-- 端到端测试使用本机的 Edge 或 Chrome 打开构建好的离线文件。若找不到浏览器，可将环境变量 `BAS_BROWSER` 设为浏览器可执行文件路径。
+- 构建会执行 TypeScript 类型检查，生成 `dist/` 目录。运行 `npm run preview` 可预览构建结果。
+- 端到端测试会启动本地预览服务，用本机的 Edge 或 Chrome 访问构建结果。若找不到浏览器，可将环境变量 `BAS_BROWSER` 设为浏览器可执行文件路径。
+
+### 部署和发布
+
+- 要**更新在线版**，请在 [Deploy to GitHub Pages](https://github.com/zwzw2233/BAS-Studio/actions/workflows/deploy-pages.yml) 选择 `Run workflow`，从 `main` 运行。只推送到 `main` 不会自动部署。
+- 要**发布新版本**，请推送一个新的版本标签。这会同时启动 Pages 部署和 [Release 工作流](https://github.com/zwzw2233/BAS-Studio/actions/workflows/release.yml)。测试和构建通过后，Release 工作流会生成带 ZIP 附件的草稿。请在 [Releases](https://github.com/zwzw2233/BAS-Studio/releases) 中补充更新说明后发布。带连字符的标签会生成预发布草稿。
 
 ### 文件结构
 
