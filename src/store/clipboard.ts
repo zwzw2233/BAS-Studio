@@ -76,8 +76,12 @@ export function pasteClipboard(): boolean {
     const rel = new Map(targets.map((id) => [id, s.time - (locateLayer(s.project, id)?.dm.start ?? 0)]));
     apply((d) => {
       for (const id of targets) {
-        const l = d.danmakus.flatMap((x) => x.layers).find((x) => x.id === id);
-        if (!l) continue;
+        const r = locateLayer(d, id);
+        if (!r || r.dm.locked || r.layer.locked) {
+          skipped += c.items.length;
+          continue;
+        }
+        const l = r.layer;
         for (const it of c.items) {
           const spec = getSpec(l.type, it.propId);
           const st = l.props[it.propId];
@@ -116,7 +120,7 @@ export function pasteClipboard(): boolean {
     return c;
   });
   for (const c of copies) if (c.parentId) c.parentId = idMap.get(c.parentId) ?? null;
-  insertLayers(copies);
+  if (!insertLayers(copies)) return false;
   toast(`已粘贴 ${copies.length} 个图层`, 'ok');
   return true;
 }

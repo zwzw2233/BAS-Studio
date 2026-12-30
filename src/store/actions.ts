@@ -29,8 +29,9 @@ const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v
 function loc(d: Draft<Project> | Project, id: string) {
   return locateLayer(d as Project, id);
 }
-function findLayer(d: Draft<Project> | Project, id: string): Layer | undefined {
-  return loc(d, id)?.layer;
+function editableLayer(d: Draft<Project> | Project, id: string): Layer | undefined {
+  const r = loc(d, id);
+  return r && !r.dm.locked && !r.layer.locked ? r.layer : undefined;
 }
 function findDm(d: Draft<Project> | Project, id: string): Danmaku | undefined {
   return (d as Project).danmakus.find((x) => x.id === id);
@@ -231,6 +232,7 @@ export function addDanmaku(opts: { name?: string; start?: number; layers?: Layer
   const expand = opts.expand ?? layers.length <= 8;
   setState({
     selDanmaku: dm.id,
+    mobilePanel: 'timeline',
     selLayers: [],
     selKeys: [],
     expanded: { ...getState().expanded, [dm.id]: expand },
@@ -241,6 +243,11 @@ export function addDanmaku(opts: { name?: string; start?: number; layers?: Layer
 export function deleteDanmakus(ids: string[]) {
   if (!ids.length) return;
   const set = new Set(ids);
+  for (const dm of getState().project.danmakus) {
+    if (dm.locked || dm.layers.some((l) => l.locked)) set.delete(dm.id);
+  }
+  if (set.size < ids.length) toast('已跳过锁定的弹幕或含锁定图层的弹幕', 'warn');
+  if (!set.size) return;
   apply((d) => {
     d.danmakus = d.danmakus.filter((x) => !set.has(x.id));
   });
@@ -256,7 +263,7 @@ export function duplicateDanmaku(id: string): string | null {
 export function updateDanmaku(id: string, patch: Partial<Pick<Danmaku, 'name' | 'enabled' | 'locked'>>, merge?: string) {
   apply((d) => {
     const x = findDm(d, id);
-    if (x) Object.assign(x, patch);
+    if (x && (!x.locked || patch.name === undefined)) Object.assign(x, patch);
   }, { merge });
 }
 
@@ -264,7 +271,7 @@ export function updateDanmaku(id: string, patch: Partial<Pick<Danmaku, 'name' | 
 export function setDanmakuStart(id: string, start: number, merge?: string) {
   apply((d) => {
     const x = findDm(d, id);
-    if (!x) return;
+    if (!x || x.locked) return;
     x.start = Math.max(0, Math.round(start));
     fitDuration(d);
   }, { merge });
@@ -283,13 +290,20 @@ function ensureDanmaku(): Danmaku {
 }
 
 export function addLayer(type: LayerType, opts: NewLayerOpts = {}): string {
-  const dm = ensureDanmaku();
   const s = getState();
+  const active = activeDanmaku();
+  // 空工程直接添加图层时，把创建首条弹幕合并到同一步撤销。
+  const dm = active ?? createDanmaku(nextDanmakuName(s.project.danmakus), s.time);
+  if (dm.locked) {
+    toast('这条弹幕已锁定，请先解锁或新建弹幕', 'warn');
+    return '';
+  }
   // 入点 = 时间指针（相对这条弹幕）；出点默认跟这条弹幕的结尾对齐，至少 3 秒
   const tin = opts.inPoint ?? Math.max(0, s.time - dm.start);
   const tout = opts.outPoint ?? Math.max(tin + 3000, danmakuLength(dm));
   let newId = '';
   apply((d) => {
+    if (!active) d.danmakus.splice(sortedIndex(d.danmakus, dm.start), 0, dm);
     const x = findDm(d, dm.id);
     if (!x) return;
     const layer = createLayer(type, x.layers as Layer[], tout, { ...opts, inPoint: tin, outPoint: tout });
@@ -299,13 +313,18 @@ export function addLayer(type: LayerType, opts: NewLayerOpts = {}): string {
     x.layers.splice(idxs.length ? Math.min(...idxs) : 0, 0, layer);
     fitDuration(d);
   });
-  setState({ selDanmaku: dm.id, selLayers: [newId], selKeys: [], rightTab: 'props', expanded: { ...getState().expanded, [dm.id]: true } });
+  if (s.time < dm.start) setTime(dm.start);
+  setState({ selDanmaku: dm.id, selLayers: [newId], selKeys: [], rightTab: 'props', mobilePanel: 'side', expanded: { ...getState().expanded, [dm.id]: true } });
   return newId;
 }
 
 /** 批量加入现成的图层（导入 SVG 时用）：放进当前弹幕的最上面 */
 export function insertLayers(layers: Layer[], select = true) {
   const dm = ensureDanmaku();
+  if (dm.locked) {
+    toast('请先解锁当前弹幕', 'warn');
+    return false;
+  }
   apply((d) => {
     const x = findDm(d, dm.id);
     if (!x) return;
@@ -314,11 +333,22 @@ export function insertLayers(layers: Layer[], select = true) {
     fitDuration(d);
   });
   if (select) setState({ selDanmaku: dm.id, selLayers: layers.map((l) => l.id), selKeys: [] });
+  return true;
 }
 
 export function deleteLayers(ids: string[]) {
   if (!ids.length) return;
   const set = new Set(ids);
+  for (const dm of getState().project.danmakus) {
+    for (const l of dm.layers) {
+      if (dm.locked || l.locked) {
+        set.delete(l.id);
+        if (l.parentId) set.delete(l.parentId);
+      }
+    }
+  }
+  if (set.size < ids.length) toast('已跳过锁定图层及其父级', 'warn');
+  if (!set.size) return;
   apply((d) => {
     for (const x of d.danmakus) {
       if (!x.layers.some((l) => set.has(l.id))) continue;
@@ -336,6 +366,7 @@ export function duplicateLayers(ids: string[]) {
   const plain = getState().project;
   apply((d) => {
     for (const x of d.danmakus) {
+      if (x.locked) continue;
       const src = (plain.danmakus.find((p) => p.id === x.id)?.layers ?? []).filter((l) => ids.includes(l.id));
       if (!src.length) continue;
       const copies = cloneLayers(src);
@@ -348,14 +379,15 @@ export function duplicateLayers(ids: string[]) {
       }
     }
   });
-  setState({ selLayers: created, selKeys: [] });
+  if (created.length) setState({ selLayers: created, selKeys: [] });
+  else toast('请先解锁弹幕', 'warn');
 }
 
 /** 把图层移动到它所在弹幕里的新序号（0 为最上层） */
 export function moveLayer(id: string, toIndex: number) {
   apply((d) => {
     const r = loc(d, id);
-    if (!r) return;
+    if (!r || r.dm.locked || r.layer.locked) return;
     const ls = r.dm.layers;
     const from = ls.findIndex((l) => l.id === id);
     const [l] = ls.splice(from, 1);
@@ -366,8 +398,9 @@ export function moveLayer(id: string, toIndex: number) {
 export function moveLayersBy(ids: string[], delta: number) {
   apply((d) => {
     for (const x of d.danmakus) {
+      if (x.locked) continue;
       const ls = x.layers;
-      const idx = ids.map((id) => ls.findIndex((l) => l.id === id)).filter((i) => i >= 0).sort((a, b) => a - b);
+      const idx = ids.map((id) => ls.findIndex((l) => l.id === id && !l.locked)).filter((i) => i >= 0).sort((a, b) => a - b);
       if (!idx.length) continue;
       if (delta < 0 && idx[0] === 0) continue;
       if (delta > 0 && idx[idx.length - 1] === ls.length - 1) continue;
@@ -384,11 +417,12 @@ export function moveLayersBy(ids: string[], delta: number) {
 export function renameLayer(id: string, name: string): string | null {
   const r = locateLayer(getState().project, id);
   if (!r) return '图层不存在';
+  if (r.dm.locked || r.layer.locked) return '请先解锁后再重命名';
   // BAS 对象名只需在同一条弹幕里不重复
   const err = nameError(name, r.dm.layers, id);
   if (err) return err;
   apply((d) => {
-    const l = findLayer(d, id);
+    const l = editableLayer(d, id);
     if (l) l.name = name;
   });
   return null;
@@ -396,15 +430,16 @@ export function renameLayer(id: string, name: string): string | null {
 
 export function updateLayer(id: string, patch: Partial<Pick<Layer, 'note' | 'enabled' | 'locked' | 'isNull'>>, merge?: string) {
   apply((d) => {
-    const l = findLayer(d, id);
-    if (l) Object.assign(l, patch);
+    const r = loc(d, id);
+    if (!r || r.dm.locked || (r.layer.locked && (patch.note !== undefined || patch.isNull !== undefined))) return;
+    Object.assign(r.layer, patch);
   }, { merge });
 }
 
 /** 设置入出点（相对所在弹幕的出现时间） */
 export function setInOut(id: string, inPoint: number | null, outPoint: number | null, merge?: string) {
   apply((d) => {
-    const l = findLayer(d, id);
+    const l = editableLayer(d, id);
     if (!l) return;
     let a = inPoint ?? l.inPoint;
     let b = outPoint ?? l.outPoint;
@@ -428,7 +463,7 @@ export function setInOutAbs(id: string, inAbs: number | null, outAbs: number | n
 export function shiftLayers(ids: string[], delta: number, base: Map<string, Layer>, merge?: string) {
   apply((d) => {
     for (const id of ids) {
-      const l = findLayer(d, id);
+      const l = editableLayer(d, id);
       const b = base.get(id);
       if (!l || !b) continue;
       // 入点和所有关键帧都不能移到弹幕出现之前：整体位移量按最早的那个限制，保持相对间隔
@@ -465,16 +500,18 @@ export function setParent(id: string, parentId: string | null, position?: [numbe
     }
     // 不能把自己或自己的后代设为父级
     let q: Layer | undefined = p;
+    const seen = new Set<string>([id]);
     while (q) {
-      if (q.id === id) {
+      if (seen.has(q.id)) {
         toast('不能形成父子循环', 'warn');
         return;
       }
+      seen.add(q.id);
       q = q.parentId ? layers.find((l) => l.id === q!.parentId) : undefined;
     }
   }
   apply((d) => {
-    const l = findLayer(d, id);
+    const l = editableLayer(d, id);
     if (!l) return;
     l.parentId = parentId;
     if (position && !l.props.position.keys) l.props.position.v = position;
@@ -483,7 +520,7 @@ export function setParent(id: string, parentId: string | null, position?: [numbe
 
 export function setTarget(id: string, target: ButtonTarget, merge?: string) {
   apply((d) => {
-    const l = findLayer(d, id);
+    const l = editableLayer(d, id);
     if (l) l.target = target;
   }, { merge });
 }
@@ -518,7 +555,7 @@ export function setPropMany(updates: { layerId: string; propId: string; value: P
   const times = new Map(updates.map((u) => [u.layerId, Math.max(0, relNow(u.layerId, p))]));
   apply((d) => {
     for (const u of updates) {
-      const l = findLayer(d, u.layerId);
+      const l = editableLayer(d, u.layerId);
       const st = l?.props[u.propId];
       if (!l || !st) continue;
       const spec = getSpec(l.type, u.propId);
@@ -532,7 +569,7 @@ export function setPropMany(updates: { layerId: string; propId: string; value: P
 export function toggleStopwatch(layerId: string, propId: string) {
   const t = Math.max(0, relNow(layerId));
   apply((d) => {
-    const l = findLayer(d, layerId);
+    const l = editableLayer(d, layerId);
     const st = l?.props[propId];
     const spec = l && getSpec(l.type, propId);
     if (!l || !st || !spec?.anim) return;
@@ -549,7 +586,7 @@ export function toggleStopwatch(layerId: string, propId: string) {
 export function toggleKeyAtTime(layerId: string, propId: string) {
   const t = Math.max(0, relNow(layerId));
   apply((d) => {
-    const l = findLayer(d, layerId);
+    const l = editableLayer(d, layerId);
     const st = l?.props[propId];
     const spec = l && getSpec(l.type, propId);
     if (!l || !st || !spec?.anim) return;
@@ -574,7 +611,7 @@ export function removeKeys(refs: KeyRef[]) {
   const p = getState().project;
   apply((d) => {
     for (const r of refs) {
-      const l = findLayer(d, r.layerId);
+      const l = editableLayer(d, r.layerId);
       const st = l?.props[r.propId];
       if (!l || !st?.keys) continue;
       const spec = getSpec(l.type, r.propId)!;
@@ -656,7 +693,7 @@ export function dragKeys(snap: KeySnapshot, moved: Set<string>, delta: number, m
   apply((d) => {
     for (const [tk, base] of snap) {
       const [lid, pid] = tk.split('/');
-      const st = findLayer(d, lid)?.props[pid];
+      const st = editableLayer(d, lid)?.props[pid];
       if (!st) continue;
       const byTime = new Map<number, Keyframe>();
       for (const k of base) if (!moved.has(k.id)) byTime.set(k.t, { ...k });
@@ -671,7 +708,7 @@ export function setKeyTimes(updates: { ref: KeyRef; t: number }[], merge?: strin
   apply((d) => {
     const touched = new Map<string, Set<string>>();
     for (const u of updates) {
-      const l = findLayer(d, u.ref.layerId);
+      const l = editableLayer(d, u.ref.layerId);
       const st = l?.props[u.ref.propId];
       const k = st?.keys?.find((x) => x.id === u.ref.keyId);
       if (!k) continue;
@@ -682,7 +719,7 @@ export function setKeyTimes(updates: { ref: KeyRef; t: number }[], merge?: strin
     }
     for (const [tk, moved] of touched) {
       const [lid, pid] = tk.split('/');
-      const st = findLayer(d, lid)!.props[pid];
+      const st = editableLayer(d, lid)!.props[pid];
       if (!st.keys) continue;
       const byTime = new Map<number, Keyframe>();
       for (const k of st.keys as Keyframe[]) {
@@ -698,7 +735,7 @@ export function setKeysEase(refs: KeyRef[], ease: Easing, merge?: string) {
   if (!refs.length) return;
   apply((d) => {
     for (const r of refs) {
-      const k = findLayer(d, r.layerId)?.props[r.propId]?.keys?.find((x) => x.id === r.keyId);
+      const k = editableLayer(d, r.layerId)?.props[r.propId]?.keys?.find((x) => x.id === r.keyId);
       if (k) k.ease = { ...ease };
     }
   }, { merge });
@@ -706,7 +743,7 @@ export function setKeysEase(refs: KeyRef[], ease: Easing, merge?: string) {
 
 export function setKeyValue(ref: KeyRef, v: PropValue, merge?: string) {
   apply((d) => {
-    const k = findLayer(d, ref.layerId)?.props[ref.propId]?.keys?.find((x) => x.id === ref.keyId);
+    const k = editableLayer(d, ref.layerId)?.props[ref.propId]?.keys?.find((x) => x.id === ref.keyId);
     if (k) k.v = v;
   }, { merge });
 }

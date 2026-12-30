@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { parseSvg, type SvgShape } from '../bas/svg';
 import { EASING_PRESETS, bezier, easingEquals, easingLabel, normalizeEasing } from '../model/easing';
 import { valueAt } from '../model/evaluate';
@@ -32,9 +32,12 @@ import {
   updateProject,
 } from '../store/actions';
 import { compiledFor } from '../store/compiled';
+import { readPref, writePref } from '../store/drafts';
 import { endMerge, getState, setState, toast, useStudio, type KeyRef } from '../store/store';
 import { copyDanmakuCode } from './CodePanel';
+import { editText } from './editText';
 import { Icon } from './icons';
+import { CenterTools, MotionTools } from './MotionTools';
 import { DANMAKU_COLOR, LAYER_COLOR } from './Timeline';
 import { positionForReparent } from './Viewer';
 import { Check, ColorField, MsField, NumberField, TextArea, TextField, TimeField, newGesture } from './widgets';
@@ -51,7 +54,7 @@ const FONT_SUGGEST = ['黑体', '微软雅黑', '宋体', '楷体', '仿宋', '�
 
 function Sec({ id, title, children, extra, defaultOpen = true }: { id: string; title: string; children: ReactNode; extra?: ReactNode; defaultOpen?: boolean }) {
   const [open, setOpen] = useState(() => {
-    const saved = localStorage.getItem('bas-studio-public:sec:' + id);
+    const saved = readPref('bas-studio-public:sec:' + id);
     return saved === null ? defaultOpen : saved !== '0';
   });
   return (
@@ -60,7 +63,7 @@ function Sec({ id, title, children, extra, defaultOpen = true }: { id: string; t
         className={'sec-head' + (open ? '' : ' closed')}
         aria-expanded={open}
         onClick={() => {
-          localStorage.setItem('bas-studio-public:sec:' + id, open ? '0' : '1');
+          writePref('bas-studio-public:sec:' + id, open ? '0' : '1');
           setOpen(!open);
         }}
       >
@@ -559,7 +562,12 @@ export async function importSvgFile(file: File, into?: Layer) {
   }
   for (const w of parsed.warnings) toast(w, 'warn');
   const s = getState();
-  const base = into ?? null;
+  const target = into ? locateLayer(s.project, into.id) : null;
+  if (into && (!target || target.dm.locked || target.layer.locked || !s.selLayers.includes(into.id))) {
+    toast('图层已切换或锁定，请重新选择导入目标', 'warn');
+    return;
+  }
+  const base = target?.layer ?? null;
   const stem = file.name.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_]/g, '') || 'svg';
   if (base && parsed.shapes.length === 1) {
     updateProject((d) => {
@@ -592,7 +600,7 @@ export async function importSvgFile(file: File, into?: Layer) {
     if (!r) return;
     const pos = valueAt(base.props.position, PROPS.path[0], Math.max(0, s.time - r.dm.start)) as Vec2;
     const created = make(base.inPoint, base.outPoint, pos, Number(base.props.width.v) || 20, r.dm.layers);
-    insertLayers(created);
+    if (!insertLayers(created)) return;
     deleteLayers([base.id]);
     toast(`已从 ${file.name} 导入 ${created.length} 个图形图层`, 'ok');
     return;
@@ -607,149 +615,186 @@ export async function importSvgFile(file: File, into?: Layer) {
 // 面板
 // ---------------------------------------------------------------------------
 
+function LockNotice({ dm, layer }: { dm: Danmaku; layer?: Layer }) {
+  if (!dm.locked && !layer?.locked) return null;
+  return (
+    <div className="lock-note">
+      <Icon name="lock" size={16} />{dm.locked ? '整条弹幕已锁定' : '当前图层已锁定'}
+      <button className="btn small solid" onClick={() => {
+        if (dm.locked) updateDanmaku(dm.id, { locked: false });
+        else if (layer) updateLayer(layer.id, { locked: false });
+      }}>解锁</button>
+    </div>
+  );
+}
+
+function TimeNotice({ start, end }: { start: number; end: number }) {
+  const outside = useStudio((s) => !s.playing && (s.time < start || s.time >= end));
+  if (!outside || end <= start) return null;
+  return <button className="time-note" onClick={() => setTime(start)}>
+    <Icon name="clock" size={16} />当前时间不在选中范围内，跳至 {formatTime(start)}
+  </button>;
+}
+
 function LayerInspector({ layer, dm }: { layer: Layer; dm: Danmaku }) {
   const layers = dm.layers;
   const start = dm.start;
   const svgInput = useRef<HTMLInputElement>(null);
   const specs = PROPS[layer.type];
+  const primary = layer.isNull ? [] : layer.type === 'text' ? ['content', 'fontSize', 'color', 'fontFamily'] : layer.type === 'button' ? ['text', 'fontSize', 'textColor'] : [];
+  const keySelected = useStudio((s) => s.selKeys.some((k) => k.layerId === layer.id));
   const sections: Section[] = [];
-  for (const s of specs) if (!sections.includes(s.section)) sections.push(s.section);
+  for (const s of specs) if (!primary.includes(s.id) && !sections.includes(s.section)) sections.push(s.section);
   const parentOptions = layers.filter((l) => l.type === 'text' && l.id !== layer.id);
 
   return (
     <div className="insp">
-      <div className="insp-head">
-        <span className="type-dot" style={{ background: LAYER_COLOR(layer) }} />
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <TextField value={layer.name} validate={(v) => nameError(v, layers, layer.id)} onCommit={(v) => renameLayer(layer.id, v)} />
+      <LockNotice dm={dm} layer={layer} />
+      <TimeNotice start={start + layer.inPoint} end={start + layer.outPoint} />
+      <fieldset className="edit-fields" disabled={dm.locked || layer.locked}>
+        <div className="insp-head">
+          <span className="type-dot" style={{ background: LAYER_COLOR(layer) }} />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <TextField value={layer.name} validate={(v) => nameError(v, layers, layer.id)} onCommit={(v) => renameLayer(layer.id, v)} />
+          </div>
+          <span className="muted" title={`所在弹幕：${dm.name}（出现时间 ${dm.start}ms）`}>
+            {layer.isNull ? '空对象' : LAYER_TYPE_LABEL[layer.type]} · {dm.name}
+          </span>
+          <button className="btn icon" title="复制图层（Ctrl+D）" onClick={() => duplicateLayers([layer.id])}>
+            <Icon name="duplicate" />
+          </button>
+          <button className="btn icon danger" title="删除图层（Delete）" onClick={() => deleteLayers([layer.id])}>
+            <Icon name="trash" />
+          </button>
         </div>
-        <span className="muted" title={`所在弹幕：${dm.name}（出现时间 ${dm.start}ms）`}>
-          {layer.isNull ? '空对象' : LAYER_TYPE_LABEL[layer.type]} · {dm.name}
-        </span>
-        <button className="btn icon" title="复制图层（Ctrl+D）" onClick={() => duplicateLayers([layer.id])}>
-          <Icon name="duplicate" />
-        </button>
-        <button className="btn icon danger" title="删除图层（Delete）" onClick={() => deleteLayers([layer.id])}>
-          <Icon name="trash" />
-        </button>
-      </div>
 
-      <KeyframeSection layer={layer} start={start} />
-
-      <Sec id="layer" title="图层">
-        <div className="row">
-          <span />
-          <span className="row-label">备注</span>
-          <span className="row-value">
-            <TextField value={layer.note} mono={false} placeholder="只在编辑器里显示" onCommit={(v) => updateLayer(layer.id, { note: v })} />
-          </span>
-        </div>
-        <div className="row">
-          <span />
-          <span className="row-label" title="入点之前不显示（自动生成隐藏代码）；视频时间">
-            入点
-          </span>
-          <span className="row-value">
-            <TimeField value={start + layer.inPoint} title="视频时间；不能早于这条弹幕的出现时间" onCommit={(v) => setInOutAbs(layer.id, v, null)} />
-            <button className="btn small" title="设为当前时间（Alt+[）" onClick={() => setInOutAbs(layer.id, getState().time, null)}>
-              当前
-            </button>
-          </span>
-        </div>
-        <div className="row">
-          <span />
-          <span className="row-label" title="消失的时间（视频时间）；生成代码时用 set 链的时长实现，不写 duration">
-            出点
-          </span>
-          <span className="row-value">
-            <TimeField value={start + layer.outPoint} title="视频时间" onCommit={(v) => setInOutAbs(layer.id, null, v)} />
-            <button className="btn small" title="设为当前时间（Alt+]）" onClick={() => setInOutAbs(layer.id, null, getState().time)}>
-              当前
-            </button>
-          </span>
-        </div>
-        <div className="row">
-          <span />
-          <span className="row-label">持续</span>
-          <span className="row-value muted">{formatSec(layer.outPoint - layer.inPoint)}</span>
-        </div>
-        <div className="row">
-          <span />
-          <span className="row-label">父级</span>
-          <span className="row-value">
-            <select
-              className="sel"
-              value={layer.parentId ?? ''}
-              onChange={(e) => {
-            e.currentTarget.blur();
-                const pid = e.target.value || null;
-                setParent(layer.id, pid, positionForReparent(layer.id, pid) ?? undefined);
-              }}
-            >
-              <option value="">无</option>
-              {parentOptions.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                  {p.isNull ? '（空对象）' : ''}
-                </option>
-              ))}
-            </select>
-          </span>
-        </div>
-        {layer.parentId && (
-          <div className="row-hint">子级的缩放、旋转、透明度会叠加父级；位置是相对父级文字框的百分比；父级出点后子级一起消失。</div>
+        {keySelected && <KeyframeSection layer={layer} start={start} />}
+        {!!primary.length && (
+          <div className="main-content">
+            {primary.map((id) => <PropRow key={id} layer={layer} spec={specs.find((spec) => spec.id === id)!} start={start} />)}
+          </div>
         )}
-        <div className="row">
-          <span />
-          <span className="row-label">选项</span>
-          <span className="row-value" style={{ gap: 12 }}>
-            <Check checked={layer.enabled} onChange={(v) => updateLayer(layer.id, { enabled: v })} label="导出" />
-            <Check checked={layer.locked} onChange={(v) => updateLayer(layer.id, { locked: v })} label="锁定" />
-            {layer.type === 'text' && <Check checked={layer.isNull} onChange={(v) => updateLayer(layer.id, { isNull: v })} label="空对象" />}
-          </span>
-        </div>
-      </Sec>
+        <Sec id="motion" title="快捷动效" defaultOpen={false} extra={<span className="muted"><Icon name="wand" size={13} /> 入场 / 退场</span>}>
+          <MotionTools />
+        </Sec>
+        {!keySelected && <KeyframeSection layer={layer} start={start} />}
 
-      {sections.map((sec) => (
-        <Sec
-          key={sec}
-          id={'sec-' + sec}
-          title={SECTION_LABEL[sec]}
-          extra={
-            sec === 'path' ? (
-              <span
-                className="btn small solid"
-                role="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  svgInput.current?.click();
+        <Sec id="layer" title="时间与层级" defaultOpen={false} extra={<span className="muted">{formatTime(start + layer.inPoint)} – {formatTime(start + layer.outPoint)}</span>}>
+          <div className="row">
+            <span />
+            <span className="row-label">备注</span>
+            <span className="row-value">
+              <TextField value={layer.note} mono={false} placeholder="只在编辑器里显示" onCommit={(v) => updateLayer(layer.id, { note: v })} />
+            </span>
+          </div>
+          <div className="row">
+            <span />
+            <span className="row-label" title="入点之前不显示（自动生成隐藏代码）；视频时间">
+              入点
+            </span>
+            <span className="row-value">
+              <TimeField value={start + layer.inPoint} title="视频时间；不能早于这条弹幕的出现时间" onCommit={(v) => setInOutAbs(layer.id, v, null)} />
+              <button className="btn small" title="设为当前时间（Alt+[）" onClick={() => setInOutAbs(layer.id, getState().time, null)}>
+                当前
+              </button>
+            </span>
+          </div>
+          <div className="row">
+            <span />
+            <span className="row-label" title="消失的时间（视频时间）；生成代码时用 set 链的时长实现，不写 duration">
+              出点
+            </span>
+            <span className="row-value">
+              <TimeField value={start + layer.outPoint} title="视频时间" onCommit={(v) => setInOutAbs(layer.id, null, v)} />
+              <button className="btn small" title="设为当前时间（Alt+]）" onClick={() => setInOutAbs(layer.id, null, getState().time)}>
+                当前
+              </button>
+            </span>
+          </div>
+          <div className="row">
+            <span />
+            <span className="row-label">持续</span>
+            <span className="row-value muted">{formatSec(layer.outPoint - layer.inPoint)}</span>
+          </div>
+          <div className="row">
+            <span />
+            <span className="row-label">父级</span>
+            <span className="row-value">
+              <select
+                className="sel"
+                value={layer.parentId ?? ''}
+                onChange={(e) => {
+              e.currentTarget.blur();
+                  const pid = e.target.value || null;
+                  setParent(layer.id, pid, positionForReparent(layer.id, pid) ?? undefined);
                 }}
               >
-                <Icon name="upload" />
-                导入 SVG
-              </span>
-            ) : undefined
-          }
-        >
-          {specs
-            .filter((s) => s.section === sec)
-            .map((s) => (
-              <PropRow key={s.id} layer={layer} spec={s} start={start} />
-            ))}
+                <option value="">无</option>
+                {parentOptions.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                    {p.isNull ? '（空对象）' : ''}
+                  </option>
+                ))}
+              </select>
+            </span>
+          </div>
+          {layer.parentId && (
+            <div className="row-hint">子级的缩放、旋转、透明度会叠加父级；位置是相对父级文字框的百分比；父级出点后子级一起消失。</div>
+          )}
+          <div className="row">
+            <span />
+            <span className="row-label">选项</span>
+            <span className="row-value" style={{ gap: 12 }}>
+              <Check checked={layer.enabled} onChange={(v) => updateLayer(layer.id, { enabled: v })} label="显示" />
+              <Check checked={layer.locked} onChange={(v) => updateLayer(layer.id, { locked: v })} label="锁定" />
+              {layer.type === 'text' && <Check checked={layer.isNull} onChange={(v) => updateLayer(layer.id, { isNull: v })} label="空对象" />}
+            </span>
+          </div>
         </Sec>
-      ))}
-      {layer.type === 'button' && <TargetEditor layer={layer} />}
-      <input
-        ref={svgInput}
-        type="file"
-        accept=".svg,image/svg+xml"
-        hidden
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) importSvgFile(f, layer);
-          e.target.value = '';
-        }}
-      />
+
+        {sections.map((sec) => (
+          <Sec
+            key={sec}
+            id={'sec-' + sec}
+            title={SECTION_LABEL[sec]}
+            extra={
+              sec === 'path' ? (
+                <span
+                  className="btn small solid"
+                  role="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    svgInput.current?.click();
+                  }}
+                >
+                  <Icon name="upload" />
+                  导入 SVG
+                </span>
+              ) : undefined
+            }
+          >
+            {sec === 'transform' && <CenterTools />}
+            {specs
+              .filter((s) => s.section === sec && !primary.includes(s.id))
+              .map((s) => (
+                <PropRow key={s.id} layer={layer} spec={s} start={start} />
+              ))}
+          </Sec>
+        ))}
+        {layer.type === 'button' && <TargetEditor layer={layer} />}
+        <input
+          ref={svgInput}
+          type="file"
+          accept=".svg,image/svg+xml"
+          hidden
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) importSvgFile(f, layer);
+            e.target.value = '';
+          }}
+        />
+      </fieldset>
     </div>
   );
 }
@@ -761,90 +806,94 @@ function DanmakuInspector({ dm, index }: { dm: Danmaku; index: number }) {
   const problems = c.result.diagnostics.filter((d) => d.level !== 'info').length + (c.parsed.ok ? 0 : 1);
   return (
     <div className="insp">
-      <div className="insp-head">
-        <span className="dm-swatch" style={{ background: DANMAKU_COLOR(index), flex: 'none' }} />
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <TextField value={dm.name} mono={false} onCommit={(v) => v.trim() && updateDanmaku(dm.id, { name: v.trim() })} />
+      <LockNotice dm={dm} />
+      <TimeNotice start={dm.start} end={dm.start + len} />
+      <fieldset className="edit-fields" disabled={dm.locked}>
+        <div className="insp-head">
+          <span className="dm-swatch" style={{ background: DANMAKU_COLOR(index), flex: 'none' }} />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <TextField value={dm.name} mono={false} onCommit={(v) => v.trim() && updateDanmaku(dm.id, { name: v.trim() })} />
+          </div>
+          <span className="muted">弹幕</span>
+          <button className="btn icon" title="复制这条弹幕" onClick={() => duplicateDanmaku(dm.id)}>
+            <Icon name="duplicate" />
+          </button>
+          <button className="btn icon danger" title="删除这条弹幕（Delete）" onClick={() => deleteDanmakus([dm.id])}>
+            <Icon name="trash" />
+          </button>
         </div>
-        <span className="muted">弹幕</span>
-        <button className="btn icon" title="复制这条弹幕" onClick={() => duplicateDanmaku(dm.id)}>
-          <Icon name="duplicate" />
-        </button>
-        <button className="btn icon danger" title="删除这条弹幕（Delete）" onClick={() => deleteDanmakus([dm.id])}>
-          <Icon name="trash" />
-        </button>
-      </div>
-      <Sec id="danmaku" title="弹幕">
-        <div className="row">
-          <span />
-          <span className="row-label" title="B 站 BAS 发送页面的「弹幕出现时间」">
-            出现时间
-          </span>
-          <span className="row-value">
-            <MsField value={dm.start} width={110} onCommit={(v) => setDanmakuStart(dm.id, v)} />
-            <span className="muted">ms</span>
-            <button className="btn small" title="设为时间指针所在的时刻" onClick={() => setDanmakuStart(dm.id, getState().time)}>
-              当前
+        <Sec id="danmaku" title="弹幕">
+          <div className="row">
+            <span />
+            <span className="row-label" title="B 站 BAS 发送页面的「弹幕出现时间」">
+              出现时间
+            </span>
+            <span className="row-value">
+              <MsField value={dm.start} width={110} onCommit={(v) => setDanmakuStart(dm.id, v)} />
+              <span className="muted">ms</span>
+              <button className="btn small" title="设为时间指针所在的时刻" onClick={() => setDanmakuStart(dm.id, getState().time)}>
+                当前
+              </button>
+            </span>
+          </div>
+          <div className="row-hint">= {formatTime(dm.start)}。改出现时间会让整条弹幕连同全部图层一起移动。</div>
+          <div className="row">
+            <span />
+            <span className="row-label">持续</span>
+            <span className="row-value muted">
+              {formatSec(len)}（到 {formatTime(dm.start + len)}）
+            </span>
+          </div>
+          <div className="row">
+            <span />
+            <span className="row-label">内容</span>
+            <span className="row-value muted">
+              {dm.layers.length} 个图层 · {(c.result.stats.bytes / 1024).toFixed(1)}KB{problems ? ` · ${problems} 个问题` : ''}
+            </span>
+          </div>
+          <div className="row">
+            <span />
+            <span className="row-label">选项</span>
+            <span className="row-value" style={{ gap: 12 }}>
+              <Check checked={dm.enabled} onChange={(v) => updateDanmaku(dm.id, { enabled: v })} label="预览和导出" />
+              <Check checked={dm.locked} onChange={(v) => updateDanmaku(dm.id, { locked: v })} label="锁定" />
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', padding: '8px 0 2px 22px' }}>
+            <button className="btn primary small" onClick={() => copyDanmakuCode(dm.id)}>
+              <Icon name="copy" />
+              复制这条弹幕的代码
             </button>
-          </span>
-        </div>
-        <div className="row-hint">= {formatTime(dm.start)}。改出现时间会让整条弹幕连同全部图层一起移动。</div>
-        <div className="row">
-          <span />
-          <span className="row-label">持续</span>
-          <span className="row-value muted">
-            {formatSec(len)}（到 {formatTime(dm.start + len)}）
-          </span>
-        </div>
-        <div className="row">
-          <span />
-          <span className="row-label">内容</span>
-          <span className="row-value muted">
-            {dm.layers.length} 个图层 · {(c.result.stats.bytes / 1024).toFixed(1)}KB{problems ? ` · ${problems} 个问题` : ''}
-          </span>
-        </div>
-        <div className="row">
-          <span />
-          <span className="row-label">选项</span>
-          <span className="row-value" style={{ gap: 12 }}>
-            <Check checked={dm.enabled} onChange={(v) => updateDanmaku(dm.id, { enabled: v })} label="预览" />
-            <Check checked={dm.locked} onChange={(v) => updateDanmaku(dm.id, { locked: v })} label="锁定" />
-          </span>
-        </div>
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', padding: '8px 0 2px 22px' }}>
-          <button className="btn primary small" onClick={() => copyDanmakuCode(dm.id)}>
-            <Icon name="copy" />
-            复制这条弹幕的代码
-          </button>
-          <button className="btn solid small" onClick={() => setState({ rightTab: 'code' })}>
-            <Icon name="code" />
-            看代码
-          </button>
-        </div>
-      </Sec>
-      <Sec id="danmaku-add" title="往这条弹幕里添加">
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', padding: '2px 0 4px 22px' }}>
-          <button className="btn solid small" onClick={() => addLayer('text')}>
-            <Icon name="text" />
-            文本
-          </button>
-          <button className="btn solid small" onClick={() => addLayer('text', { isNull: true })}>
-            <Icon name="nullObj" />
-            空对象
-          </button>
-          <button className="btn solid small" onClick={() => addLayer('path')}>
-            <Icon name="shape" />
-            图形
-          </button>
-          <button className="btn solid small" onClick={() => addLayer('button')}>
-            <Icon name="button" />
-            按钮
-          </button>
-        </div>
-        <div className="row-hint" style={{ marginLeft: 22 }}>
-          新图层的入点在时间指针处。出现时间靠后的弹幕会整条显示在之前的弹幕上面（B 站的规则）。
-        </div>
-      </Sec>
+            <button className="btn solid small" onClick={() => setState({ rightTab: 'code' })}>
+              <Icon name="code" />
+              看代码
+            </button>
+          </div>
+        </Sec>
+        <Sec id="danmaku-add" title="添加图层">
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', padding: '2px 0 4px 22px' }}>
+            <button className="btn solid small" onClick={() => editText()}>
+              <Icon name="text" />
+              文本
+            </button>
+            <button className="btn solid small" onClick={() => addLayer('text', { isNull: true })}>
+              <Icon name="nullObj" />
+              空对象
+            </button>
+            <button className="btn solid small" onClick={() => addLayer('path')}>
+              <Icon name="shape" />
+              图形
+            </button>
+            <button className="btn solid small" onClick={() => addLayer('button')}>
+              <Icon name="button" />
+              按钮
+            </button>
+          </div>
+          <div className="row-hint" style={{ marginLeft: 22 }}>
+            新图层从时间指针处开始，最早从这条弹幕出现时开始。越晚出现的弹幕越靠上。
+          </div>
+        </Sec>
+      </fieldset>
     </div>
   );
 }
@@ -854,15 +903,18 @@ export function Inspector() {
   const selDanmaku = useStudio((s) => s.selDanmaku);
   const project = useStudio((s) => s.project);
   const sel = selLayers.map((id) => locateLayer(project, id)).filter((x): x is { dm: Danmaku; layer: Layer } => !!x);
+  useLayoutEffect(() => {
+    const body = document.querySelector('.side-body');
+    if (body) body.scrollTop = 0;
+  }, [selDanmaku, selLayers[0], selLayers.length]);
   // key：切换图层时重建面板，避免输入框里还没提交的内容在失焦时写到新选中的图层上
   if (sel.length === 1) return <LayerInspector key={sel[0].layer.id} layer={sel[0].layer} dm={sel[0].dm} />;
   if (sel.length > 1) {
     return (
-      <div className="insp-empty">
-        已选中 {sel.length} 个图层
-        <br />
-        在画面中拖动可一起移动
-        <div style={{ display: 'flex', gap: 8, justifyContent: 'center', marginTop: 12 }}>
+      <div className="insp">
+        <div className="insp-head">
+          <b>已选 {sel.length} 层</b>
+          <span className="spacer" />
           <button className="btn solid" onClick={() => duplicateLayers(selLayers)}>
             <Icon name="duplicate" />
             复制
@@ -872,6 +924,11 @@ export function Inspector() {
             删除
           </button>
         </div>
+        <Sec id="group-place" title="整体移动">
+          <CenterTools />
+          <div className="row-hint">拖动画面中的选区或按方向键一起移动。居中时保留相对间距，跳过不可见和锁定图层。</div>
+        </Sec>
+        <Sec id="group-motion" title="批量动效"><MotionTools /></Sec>
       </div>
     );
   }

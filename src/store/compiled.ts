@@ -54,3 +54,20 @@ export function useProblemCount(): { count: number; error: boolean } {
   }
   return { count, error };
 }
+
+/** 复制、清单与批量导出使用相同的检查，避免把已隐藏或没有正文的内容发出去。 */
+export function exportEntry(project: Project, dm: Danmaku) {
+  const { result, parsed } = compiledFor(project, dm);
+  const empty = result.stats.defs === 0;
+  const problem = !dm.enabled ? '已隐藏' : empty ? '没有可导出的图层'
+    : !parsed.ok ? parsed.error.message
+    : result.diagnostics.find((d) => d.level === 'error')?.message;
+  const warning = result.diagnostics.find((d) => d.level === 'warn')?.message;
+  return { dm, code: result.code, bytes: result.stats.bytes, problem, warning, empty };
+}
+
+export function exportEntries(project: Project) {
+  return project.danmakus.filter((d) => d.enabled)
+    .sort((a, b) => a.start - b.start)
+    .map((d) => exportEntry(project, d));
+}

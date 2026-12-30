@@ -3,6 +3,19 @@ import type { ReactNode } from 'react';
 const P = (d: string) => <path d={d} />;
 
 const ICONS: Record<string, ReactNode> = {
+  list: P('M7 5h10M7 10h10M7 15h10M3 5h.5M3 10h.5M3 15h.5'),
+  sliders: P('M3 6h5m4 0h5M3 14h9m4 0h1M8 4h4v4H8zM12 12h4v4h-4z'),
+  find: <g><circle cx="8.5" cy="8.5" r="5.5"/><path d="m13 13 4 4"/></g>,
+  range: P('M7 4H4v12h3M13 4h3v12h-3M8 8l4 2-4 2Z'),
+  collapse: P('M5 3l5 4 5-4M5 17l5-4 5 4M4 10h12'),
+  check: P('m3 10 4.5 5L17 5'),
+  clock: <g><circle cx="10" cy="10" r="7.5"/><path d="M10 5.5v5l3 1.5"/></g>,
+  expand: P('M3 8V3h5m4 0h5v5m0 4v5h-5m-4 0H3v-5'),
+  centerX: P('M10 2v4m0 8v4M3 6h14v8H3z'),
+  centerY: P('M2 10h4m8 0h4M6 3h8v14H6z'),
+  center: <g><circle cx="10" cy="10" r="5"/><path d="M10 2v5m0 6v5M2 10h5m6 0h5"/></g>,
+  wand: P('m3 15 10-10 2 2L5 17zM10 8l2 2M5 3v4M3 5h4m8 7v5m-2.5-2.5h5'),
+  timeline: P('M3 4h14v12H3zM3 8h14M8 8v8M10.5 11h4M11 13.5h2'),
   play: <path d="M6 4l10 6-10 6z" fill="currentColor" stroke="none" />,
   pause: (
     <g fill="currentColor" stroke="none">

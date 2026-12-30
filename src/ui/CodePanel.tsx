@@ -1,9 +1,11 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
+import { collectionText } from '../bas/batch';
 import { formatTime } from '../model/time';
 import type { Danmaku } from '../model/types';
-import { selectDanmaku, selectLayer, updateProject } from '../store/actions';
-import { compiledFor, useCurrentDanmaku } from '../store/compiled';
-import { getState, toast, useStudio } from '../store/store';
+import { selectDanmaku, updateProject } from '../store/actions';
+import { exportEntries, exportEntry, useCurrentDanmaku } from '../store/compiled';
+import { reveal } from '../store/navigation';
+import { getState, setState, toast, useStudio } from '../store/store';
 import { Icon } from './icons';
 import { Check, NumberField } from './widgets';
 
@@ -76,7 +78,11 @@ export async function copyDanmakuCode(id?: string) {
     toast('还没有弹幕', 'warn');
     return;
   }
-  const code = compiledFor(getState().project, dm).result.code;
+  const { code, problem } = exportEntry(getState().project, dm);
+  if (problem) {
+    toast(dm.name + ' · ' + problem, 'warn');
+    return;
+  }
   if (await copyText(code)) toast(`已复制“${dm.name}”的代码，发送时出现时间填 ${dm.start}`, 'ok');
   else toast('复制失败，请在代码面板里手动全选复制', 'error');
 }
@@ -85,25 +91,34 @@ export const copyCode = () => copyDanmakuCode();
 
 export function exportCode() {
   const dm = pickDanmaku();
-  if (!dm) return;
+  if (!dm) return toast('还没有弹幕', 'warn');
   const s = getState();
-  downloadText(`${safeFileName(s.project.name)}-${safeFileName(dm.name)}-${dm.start}ms.bas.txt`, compiledFor(s.project, dm).result.code);
+  const { code, problem } = exportEntry(s.project, dm);
+  if (problem) return toast(problem, 'warn');
+  downloadText(`${safeFileName(s.project.name)}-${safeFileName(dm.name)}-${dm.start}ms.bas.txt`, code);
 }
 
 /** 全部弹幕导出成一个文本文件，每条前面写明名字和出现时间 */
 export function exportAllCode() {
   const p = getState().project;
-  const parts = p.danmakus
-    .filter((d) => d.enabled)
-    .map((d) => `// ===== ${d.name} · 出现时间 ${d.start}ms（${formatTime(d.start)}）=====\n${compiledFor(p, d).result.code}`);
+  const entries = exportEntries(p);
+  const parts = entries.filter((e) => !e.empty);
+  const invalid = parts.find((e) => e.problem);
+  if (invalid) {
+    setState({ dialog: 'queue' });
+    return toast(invalid.dm.name + ' 有错误，请先在清单中检查', 'warn');
+  }
   if (!parts.length) {
     toast('没有可以导出的弹幕', 'warn');
     return;
   }
-  downloadText(`${safeFileName(p.name)}-全部弹幕.bas.txt`, parts.join('\n\n'));
+  downloadText(`${safeFileName(p.name)}-全部弹幕.bas.txt`, collectionText(parts));
+  const skipped = p.danmakus.length - parts.length;
+  toast('已导出 ' + parts.length + ' 条弹幕' + (skipped ? '，跳过 ' + skipped + ' 条空白或隐藏弹幕' : ''), 'ok');
 }
 
 export function CodePanel() {
+  const [wrap, setWrap] = useState(true);
   const { dm, compiled } = useCurrentDanmaku();
   const danmakus = useStudio((s) => s.project.danmakus);
   const exp = useStudio((s) => s.project.export);
@@ -113,7 +128,7 @@ export function CodePanel() {
   const setExp = (fn: (e: typeof exp) => void, merge?: string) => updateProject((d) => fn(d.export), merge);
 
   if (!dm || !compiled) {
-    return <div className="insp-empty">还没有弹幕。点工具栏「新建弹幕」或「导入代码」。</div>;
+    return <div className="insp-empty">还没有弹幕。点「文本」创建内容或点「导入」。</div>;
   }
   const { result, parsed } = compiled;
   const diags = result.diagnostics;
@@ -145,6 +160,9 @@ export function CodePanel() {
           <Icon name="download" />
           下载
         </button>
+        <button className="btn solid" onClick={() => setState({ dialog: 'queue' })}>
+          <Icon name="list" />复制清单
+        </button>
         <button className="btn solid" onClick={exportAllCode} title="全部弹幕导出成一个 txt，每条前面写明出现时间">
           全部导出
         </button>
@@ -158,6 +176,7 @@ export function CodePanel() {
           title="复制出现时间（毫秒），填到 B 站 BAS 发送页面的「弹幕出现时间」"
           onClick={async () => {
             if (await copyText(String(dm.start))) toast(`已复制出现时间 ${dm.start}`, 'ok');
+            else toast('复制失败，请手动复制毫秒数', 'warn');
           }}
         >
           <Icon name="copy" />
@@ -205,7 +224,7 @@ export function CodePanel() {
             <div
               key={i}
               className={'diag ' + d.level + (d.layerId ? ' clickable' : '')}
-              onClick={() => d.layerId && selectLayer(d.layerId)}
+              onClick={() => d.layerId && reveal(dm, dm.layers.find((l) => l.id === d.layerId))}
               title={d.layerId ? '点击选中该图层' : undefined}
             >
               {d.message}
@@ -213,7 +232,11 @@ export function CodePanel() {
           ))}
         </div>
       )}
-      <pre className="code-view" dangerouslySetInnerHTML={{ __html: html }} />
+      <div className="code-view-head">
+        <span className="muted">BAS 代码</span><span className="spacer" />
+        <Check label="自动换行" checked={wrap} onChange={setWrap} />
+      </div>
+      <pre className={'code-view' + (wrap ? ' wrap' : '')} dangerouslySetInnerHTML={{ __html: html }} />
     </div>
   );
 }

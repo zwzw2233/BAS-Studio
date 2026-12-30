@@ -8,6 +8,7 @@
  * 浏览器路径可用环境变量 BAS_BROWSER 指定。
  */
 import { delayedPaths, labels } from '../tests/helpers/samples.ts';
+import { editorChecks } from './editor-checks.mjs';
 import { chromium } from 'playwright-core';
 import { preview } from 'vite';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -1197,6 +1198,10 @@ await page.screenshot({ path: resolve(resultsDir, 'e2e-screenshot.png') });
 console.log('  截图：test-results/e2e-screenshot.png');
 
 ok(errors.length === 0, '页面没有报错' + (errors.length ? '：' + errors.slice(0, 3).join(' | ') : ''));
-await cleanup();
+try {
+  await editorChecks(browser, url, ok);
+} finally {
+  await cleanup();
+}
 console.log(failed ? `\n${failed} 项失败` : '\n全部通过');
 process.exit(failed ? 1 : 0);

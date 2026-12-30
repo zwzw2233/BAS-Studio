@@ -10,14 +10,15 @@ import {
   type Pt,
 } from '../bas/engine';
 import { valueAt } from '../model/evaluate';
-import { locateLayer } from '../model/project';
+import { allLayers, createProject, locateLayer } from '../model/project';
 import { getSpec } from '../model/props';
 import { formatTime } from '../model/time';
 import type { Danmaku, Layer, Vec2 } from '../model/types';
-import { selectLayer, setPropMany, topmostSelected, updateProject } from '../store/actions';
+import { selectLayer, setPropMany, setTime, topmostSelected, updateProject } from '../store/actions';
 import { compiledFor } from '../store/compiled';
-import { registerVideo, syncVideoTo } from '../store/playback';
-import { endMerge, getState, setState, toast, useStudio } from '../store/store';
+import { pause, registerVideo, syncVideoTo, togglePlay } from '../store/playback';
+import { endMerge, getState, replaceProject, setState, toast, useStudio } from '../store/store';
+import { editText } from './editText';
 import { Icon } from './icons';
 import { newGesture } from './widgets';
 
@@ -80,6 +81,37 @@ export function positionForReparent(childId: string, newParentId: string | null)
   return v ? [Math.round(v[0] * 1000) / 1000, Math.round(v[1] * 1000) / 1000] : null;
 }
 
+/** 以实际渲染边界居中，保留多选的相对位置。父子一起选中时只移动父层。 */
+export function centerSelection(axis: 'x' | 'y' | 'both') {
+  const { time, project, playing, selLayers } = getState();
+  if (playing) return toast('请先暂停预览再居中', 'warn');
+  const active = selLayers.filter((id) => {
+    const r = locateLayer(project, id);
+    return r && r.dm.enabled && !r.dm.locked && r.layer.enabled && !r.layer.locked && lastGeoms.has(id) &&
+      time >= r.dm.start + r.layer.inPoint && time < r.dm.start + r.layer.outPoint;
+  });
+  if (!active.length) return toast('请在图层可见时选中未锁定的内容', 'warn');
+  const points = active.flatMap((id) => lastGeoms.get(id)!.quad);
+  const xs = points.map((p) => p[0]);
+  const ys = points.map((p) => p[1]);
+  const delta: Pt = [
+    axis === 'y' ? 0 : (lastStage.w - Math.min(...xs) - Math.max(...xs)) / 2,
+    axis === 'x' ? 0 : (lastStage.h - Math.min(...ys) - Math.max(...ys)) / 2,
+  ];
+  const updates = [];
+  for (const id of topmostSelected(active, allLayers(project))) {
+    const { dm, layer } = locateLayer(project, id)!;
+    const f = frameOf(layer, dm.layers);
+    const dv = f && solve({ ...f, origin: [0, 0] }, delta);
+    if (!dv) return toast('无法换算子级坐标，请选中父级后再居中', 'warn');
+    const v = valueAt(layer.props.position, getSpec(layer.type, 'position')!, time - dm.start) as Vec2;
+    const value: Vec2 = [Math.round((v[0] + dv[0]) * 1000) / 1000, Math.round((v[1] + dv[1]) * 1000) / 1000];
+    updates.push({ layerId: id, propId: 'position', value });
+  }
+  setPropMany(updates);
+  if (active.length < selLayers.length) toast('已跳过当前不可见或锁定的图层', 'info');
+}
+
 function inQuad(p: Pt, q: Pt[]): boolean {
   let inside = false;
   for (let i = 0, j = q.length - 1; i < q.length; j = i++) {
@@ -106,8 +138,20 @@ interface Entry {
   stime: number;
 }
 
+export function loadReference(f: File) {
+  pause();
+  const old = getState().video.url;
+  if (old) URL.revokeObjectURL(old);
+  const url = URL.createObjectURL(f);
+  setState({ video: { ...getState().video, url, name: f.name, duration: 0 } });
+  updateProject((d) => { d.video.fileName = f.name; }, url);
+}
+
 export function Viewer() {
   const project = useStudio((s) => s.project);
+  const large = useStudio((s) => s.largePreview);
+  const fresh = useStudio((s) => s.saveStatus === 'demo');
+  const range = useStudio((s) => s.range);
   const comp = project.comp;
   const danmakus = project.danmakus;
   const time = useStudio((s) => s.time);
@@ -254,16 +298,9 @@ export function Viewer() {
     if (videoRef.current) videoRef.current.volume = video.volume;
   }, [video.volume, video.url]);
 
-  const loadVideo = (f: File) => {
-    const old = getState().video.url;
-    if (old) URL.revokeObjectURL(old);
-    const url = URL.createObjectURL(f);
-    setState({ video: { ...getState().video, url, name: f.name, duration: 0 } });
-    updateProject((d) => {
-      d.video.fileName = f.name;
-    });
-  };
   const clearVideo = () => {
+    pause();
+    updateProject((d) => { d.video.fileName = null; });
     const old = getState().video.url;
     if (old) URL.revokeObjectURL(old);
     setState({ video: { ...getState().video, url: null, name: null, duration: 0 } });
@@ -386,7 +423,7 @@ export function Viewer() {
   // ---- 叠加层绘制 ----
   const quadPath = (q: Pt[]) => 'M' + q.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join('L') + 'Z';
   const overlayItems: React.ReactNode[] = [];
-  if (!playing && size.w) {
+  if (!playing && !large && size.w) {
     // 运动路径：选中图层的位置关键帧轨迹（子级按父级当前的坐标系换算）
     for (const id of selLayers) {
       const r = locateLayer(project, id);
@@ -499,44 +536,56 @@ export function Viewer() {
   return (
     <div className="panel viewer">
       <div className="panel-head">
-        <span className="panel-title">合成</span>
-        <span className="muted">
-          {comp.width}×{comp.height} · {comp.fps}fps · {formatTime(comp.duration)}
-        </span>
-        <span className="muted" title="只渲染当前时间正在显示的弹幕；出现时间靠后的弹幕显示在上层">
-          · 正在显示 {showing}/{danmakus.length} 条弹幕
+        <button className="btn comp-settings" title="合成设置（比例、时长、帧率、背景）" onClick={() => setState({ dialog: 'comp' })}>
+          <Icon name="settings" />
+          <span className="panel-title">合成</span>
+          <span className="muted">{comp.width}×{comp.height}<span className="extra-meta"> · {comp.fps} fps · {formatTime(comp.duration)}</span></span>
+        </button>
+        <span className="muted viewer-count" title="只渲染当前时间正在显示的弹幕；出现时间靠后的弹幕显示在上层">
+          {showing} / {danmakus.length} 条显示中
         </span>
         <span className="spacer" />
         <button className={'btn small' + (showGrid ? ' on' : '')} onClick={() => setState({ showGrid: !showGrid })} title="网格（10%）">
           <Icon name="grid" />
-          网格
+          <span>网格</span>
         </button>
         <button className={'btn small' + (showSafe ? ' on' : '')} onClick={() => setState({ showSafe: !showSafe })} title="安全框">
           <Icon name="safe" />
-          安全框
+          <span>安全框</span>
+        </button>
+        <button className={'btn icon small maximize' + (large ? ' on' : '')}
+          title={large ? '退出大画面（Esc）' : '最大化预览（F）'}
+          onClick={() => setState({ largePreview: !large, hoverLayer: null })}>
+          <Icon name={large ? 'close' : 'expand'} />
         </button>
       </div>
       <div className="viewer-body" ref={bodyRef}>
         <div className="stage" ref={stageRef} style={{ width: size.w, height: size.h, background: comp.background }}>
           {video.url && (
             <video
+              key={video.url}
               ref={videoRef}
               src={video.url}
               muted={video.muted}
               preload="auto"
               playsInline
               onLoadedMetadata={(e) => {
+                if (video.url !== getState().video.url) return;
+                // 纯音频也走同一套播放时钟，保留工程选定的背景色。
+                e.currentTarget.hidden = e.currentTarget.videoWidth === 0;
                 const ms = e.currentTarget.duration * 1000;
                 setState({ video: { ...getState().video, duration: ms } });
-                // 时间轴就是视频时间：视频更长时把时间轴拉长到视频长度
+                // 用本次载入的 URL 合并文件名与自动延长的时长，一步撤销。
                 if (Number.isFinite(ms) && ms > getState().project.comp.duration) {
                   updateProject((d) => {
                     d.comp.duration = Math.ceil(ms / 1000) * 1000;
-                  });
+                  }, video.url ?? undefined);
                 }
                 syncVideoTo(getState().time);
               }}
-              onError={() => toast('视频无法播放（浏览器不支持该编码）', 'error')}
+              onError={() => {
+                if (getState().video.url === video.url) toast('无法播放参考文件，请检查音视频格式或编码', 'error');
+              }}
             />
           )}
           <div className="bas-host" ref={hostRef} />
@@ -544,7 +593,12 @@ export function Viewer() {
             className={'overlay' + (dragging ? ' dragging' : '')}
             width={size.w}
             height={size.h}
-            onPointerDown={onPointerDown}
+            onPointerDown={large ? undefined : onPointerDown}
+            onClick={large ? togglePlay : undefined}
+            onDoubleClick={(e) => {
+              const hit = hitTest(local(e));
+              if (hit && !playing && !large) editText(hit.id);
+            }}
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
             onPointerCancel={onPointerUp}
@@ -557,19 +611,43 @@ export function Viewer() {
             {grid}
             {overlayItems}
           </svg>
-          {!danmakus.length && (
+          {!large && !video.url && !playing && danmakus.every((dm) => !dm.layers.length) && (
             <div className="viewer-empty">
-              还没有弹幕
-              <br />
-              点上方「新建弹幕」，或直接点「文本」「图形」「按钮」（会在时间指针处建一条弹幕），也可以「导入代码」
+              <Icon name="text" size={28} />
+              <strong>{danmakus.length ? '给这条弹幕添加内容' : '制作第一条弹幕'}</strong>
+              <div className="actions">
+                <button className="btn primary" onClick={() => editText()}><Icon name="plus" />添加文本</button>
+                <button className="btn solid" onClick={() => setState({ dialog: 'import' })}>导入代码或字幕</button>
+              </div>
+              <span>也可拖入工程、SVG 或参考音视频</span>
             </div>
           )}
           {entries.errors.length > 0 && <div className="engine-error">引擎解析失败：{entries.errors.join('；')}</div>}
         </div>
       </div>
       <div className="viewer-foot">
-        <span className="coord">{coord ? `x ${coord[0].toFixed(2)}%  y ${coord[1].toFixed(2)}%` : '—'}</span>
-        <span className="spacer" />
+        <button className={'btn icon' + (large ? '' : ' mobile-only')} title="播放或暂停" onClick={togglePlay}><Icon name={playing ? 'pause' : 'play'} /></button>
+        <span className={large ? 'coord' : 'mobile-only coord'}>{formatTime(time)}</span>
+        {large && (
+          <>
+            <input className="preview-scrub" aria-label="预览进度" type="range" min={0} max={comp.duration}
+              step={1} value={time} onChange={(e) => setTime(+e.currentTarget.value)} onPointerUp={(e) => e.currentTarget.blur()} />
+            <span className="coord">{formatTime(comp.duration)}</span>
+          </>
+        )}
+        {!large && fresh && !playing && (
+          <button className="btn small start-blank" title="新建空工程，可撤销" onClick={() => replaceProject(createProject(), true)}>
+            <Icon name="plus" />从空白开始
+          </button>
+        )}
+        {!large && !fresh && <span className="coord pointer">{coord ? `X ${coord[0].toFixed(1)}%  Y ${coord[1].toFixed(1)}%` : '双击文字编辑 · 拖动移位'}</span>}
+        {!large && <span className="spacer" />}
+        {range && (
+          <button className="btn small on clear-range" title="清除预览区间（Alt+O）" onClick={() => setState({ range: null })}>
+            <span>{formatTime(range.start)} – {formatTime(range.end)}</span>
+            <Icon name="close" />
+          </button>
+        )}
         <input
           ref={fileRef}
           type="file"
@@ -577,26 +655,28 @@ export function Viewer() {
           hidden
           onChange={(e) => {
             const f = e.target.files?.[0];
-            if (f) loadVideo(f);
+            if (f) loadReference(f);
             e.target.value = '';
           }}
         />
         {video.url ? (
           <>
-            <span className="muted" title={video.name ?? ''} style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            <span className="muted media-name" title={video.name ?? ''} style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               <Icon name="video" size={12} /> {video.name}
             </span>
             <button className="btn small icon" title={video.muted ? '取消静音' : '静音'} onClick={() => setState({ video: { ...video, muted: !video.muted } })}>
               <Icon name={video.muted ? 'mute' : 'sound'} />
             </button>
-            <button className="btn small icon" title="移除参考视频" onClick={clearVideo}>
+            <input className="volume" title="参考音视频音量" aria-label="参考音视频音量" type="range" min={0} max={1} step={0.01}
+              value={video.volume} onChange={(e) => setState({ video: { ...getState().video, volume: +e.currentTarget.value, muted: false } })} />
+            <button className="btn small icon" title="移除参考音视频" onClick={clearVideo}>
               <Icon name="close" />
             </button>
           </>
         ) : (
-          <button className="btn small" onClick={() => fileRef.current?.click()} title="载入本地视频作为参考（不会导出）；时间轴时间 = 视频时间">
+          !large && <button className="btn small media-load" onClick={() => fileRef.current?.click()} title="载入本地音视频对时。参考文件不会随工程导出。">
             <Icon name="video" />
-            {project.video.fileName ? `重新载入参考视频（${project.video.fileName}）` : '载入参考视频'}
+            {project.video.fileName ? <span>重新载入 {project.video.fileName}</span> : '参考音视频'}
           </button>
         )}
       </div>

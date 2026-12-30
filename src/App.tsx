@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { readSource } from './bas/batch';
 import { bezier } from './model/easing';
 import { valueAt } from './model/evaluate';
 import { allLayers, locateLayer } from './model/project';
@@ -25,15 +26,22 @@ import {
 } from './store/actions';
 import { copySelection, pasteClipboard } from './store/clipboard';
 import { useProblemCount } from './store/compiled';
-import { togglePlay } from './store/playback';
-import { endMerge, flushAutosave, getState, redo, setState, toast, undo, useStudio } from './store/store';
+import { AUTOSAVE_KEY, readPref, writePref } from './store/drafts';
+import { clearRange, markRange, previewSelection } from './store/navigation';
+import { pause, togglePlay } from './store/playback';
+import { checkDraft, endMerge, flushAutosave, getState, hasUnsavedWork, redo, setState, toast, undo, useStudio } from './store/store';
 import { CodePanel, copyCode } from './ui/CodePanel';
-import { CompDialog, HelpDialog, ImportDialog } from './ui/Dialogs';
+import { CompDialog, HelpDialog } from './ui/Dialogs';
+import { ImportDialog } from './ui/ImportDialog';
+import { DraftDialog } from './ui/Drafts';
+import { editText } from './ui/editText';
+import { FindDialog } from './ui/Find';
+import { QueueDialog } from './ui/Queue';
 import { Icon } from './ui/icons';
 import { Inspector, importSvgFile } from './ui/Inspector';
 import { Timeline } from './ui/Timeline';
 import { Toolbar, openProjectFile, pickProjectFile, saveProjectFile } from './ui/Toolbar';
-import { Viewer } from './ui/Viewer';
+import { loadReference, Viewer } from './ui/Viewer';
 import { newGesture } from './ui/widgets';
 
 /** 正在输入文字：这时快捷键不生效（复选框、滑块、下拉框不算） */
@@ -59,18 +67,26 @@ function onKey(e: KeyboardEvent) {
   const ctrl = e.ctrlKey || e.metaKey;
   const k = e.key;
 
-  // 这些在输入框里也生效
-  if (ctrl && k.toLowerCase() === 's') {
+  if (e.isComposing || e.defaultPrevented || isTyping(e) || s.dialog || document.querySelector('.menu')) return;
+  if (!ctrl && !e.altKey && !e.repeat && k.toLowerCase() === 'f') {
     e.preventDefault();
-    saveProjectFile();
+    setState({ largePreview: !s.largePreview });
     return;
   }
-  if (ctrl && k.toLowerCase() === 'o') {
+  if (s.largePreview) {
+    if (k === 'Escape') setState({ largePreview: false });
+    if (![' ', 'Home', 'End', 'PageUp', 'PageDown', 'j', 'J', 'k', 'K', 'ArrowLeft', 'ArrowRight'].includes(k)) return;
+    if (k === 'ArrowLeft' || k === 'ArrowRight') {
+      e.preventDefault();
+      stepFrames(k === 'ArrowLeft' ? -1 : 1);
+      return;
+    }
+  }
+  if (ctrl && k.toLowerCase() === 'f') {
     e.preventDefault();
-    pickProjectFile();
+    setState({ dialog: 'find' });
     return;
   }
-  if (isTyping(e) || s.dialog) return;
   const target = e.target as HTMLElement | null;
   if (isControl(target) && !ctrl && CONTROL_KEYS.has(k)) return;
   const btn = target?.closest?.('button') as HTMLButtonElement | null;
@@ -137,9 +153,26 @@ function onKey(e: KeyboardEvent) {
   }
 
   switch (k) {
+    case 'i':
+    case 'I':
+    case 'o':
+    case 'O':
+      if (e.altKey) clearRange();
+      else markRange(k.toLowerCase() === 'i' ? 'start' : 'end');
+      return;
+    case '?':
+      setState({ dialog: 'help' });
+      return;
+    case 't':
+    case 'T':
+      if (!e.altKey && !e.repeat) editText();
+      return;
     case ' ':
       e.preventDefault();
-      togglePlay();
+      if (!e.repeat) {
+        if (e.shiftKey) previewSelection();
+        else togglePlay();
+      }
       return;
     case 'Home':
       e.preventDefault();
@@ -170,7 +203,7 @@ function onKey(e: KeyboardEvent) {
       else if (s.selDanmaku) {
         const dm = s.project.danmakus.find((d) => d.id === s.selDanmaku);
         deleteDanmakus([s.selDanmaku]);
-        if (dm) toast(`已删除弹幕“${dm.name}”（Ctrl+Z 可撤销）`, 'info');
+        if (dm && !getState().project.danmakus.includes(dm)) toast(`已删除弹幕“${dm.name}”（Ctrl+Z 可撤销）`, 'info');
       }
       return;
     case 'Escape':
@@ -252,7 +285,7 @@ function Toasts() {
   }, [t]);
   if (!t) return null;
   return (
-    <div className={'toast ' + t.level} onClick={() => setState({ toast: null })}>
+    <div role={t.level === 'error' ? 'alert' : 'status'} className={'toast ' + t.level}>
       {t.text}
     </div>
   );
@@ -260,88 +293,144 @@ function Toasts() {
 
 function useSplit(key: string, init: number, min: number, max: number) {
   const [v, setV] = useState(() => {
-    const s = Number(localStorage.getItem(key));
+    const s = Number(readPref(key));
     return Number.isFinite(s) && s >= min && s <= max ? s : init;
   });
   useEffect(() => {
-    localStorage.setItem(key, String(Math.round(v)));
+    writePref(key, String(Math.round(v)));
   }, [key, v]);
   return [v, setV] as const;
 }
 
 export function App() {
   const dialog = useStudio((s) => s.dialog);
+  const largePreview = useStudio((s) => s.largePreview);
+  const mobilePanel = useStudio((s) => s.mobilePanel);
   const rightTab = useStudio((s) => s.rightTab);
   const { count: problems, error: hasError } = useProblemCount();
-  const [tlH, setTlH] = useSplit('bas-studio-public:tl-h', 300, 140, 900);
-  const [sideW, setSideW] = useSplit('bas-studio-public:side-w', 350, 260, 800);
+  const [tlH, setTlH] = useSplit('bas-studio-public:tl-h', 278, 140, 900);
+  const [sideW, setSideW] = useSplit('bas-studio-public:side-w', 360, 300, 800);
   const [importText, setImportText] = useState<string | undefined>(undefined);
   const [importName, setImportName] = useState<string | undefined>(undefined);
   const dragDepth = useRef(0);
   const [dropHint, setDropHint] = useState(false);
 
   useEffect(() => {
+    if (dialog) pause();
+    if (dialog !== 'import') {
+      setImportText(undefined);
+      setImportName(undefined);
+    }
+  }, [dialog]);
+
+  useEffect(() => {
     // 鼠标点按钮/复选框时不抢焦点，否则之后按空格会再次触发那个按钮
     const keepFocus = (e: MouseEvent) => {
       const t = e.target as HTMLElement | null;
       if (document.activeElement?.closest('.key-time')) return;
-      if (t?.closest?.('button, input[type="checkbox"]')) e.preventDefault();
+      if (t?.closest?.('button, input[type="checkbox"]')) {
+        if (document.activeElement instanceof HTMLElement && document.activeElement.matches('input,textarea,select')) {
+          document.activeElement.blur();
+        }
+        e.preventDefault();
+      }
     };
     document.addEventListener('mousedown', keepFocus, true);
     window.addEventListener('keydown', onKey);
-    const save = () => flushAutosave();
+    // 在文本框拦截按键前提交当前输入，确保下载的是刚编辑的值。
+    const fileKey = (e: KeyboardEvent) => {
+      if (e.isComposing || !(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key !== 's' && key !== 'o') return;
+      e.preventDefault();
+      if (getState().dialog) return;
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      if (key === 's') saveProjectFile();
+      else pickProjectFile();
+    };
+    const save = (e: BeforeUnloadEvent) => {
+      flushAutosave();
+      if (hasUnsavedWork()) {
+        e.preventDefault();
+        e.returnValue = true;
+      }
+    };
+    const pageHide = () => flushAutosave();
+    const visibility = () => {
+      if (document.visibilityState === 'hidden') flushAutosave();
+      else checkDraft();
+    };
+    const storage = (e: StorageEvent) => {
+      if (e.key === AUTOSAVE_KEY || e.key === null) checkDraft();
+    };
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('storage', storage);
+    window.addEventListener('pagehide', pageHide);
+    window.addEventListener('keydown', fileKey, true);
     window.addEventListener('beforeunload', save);
     return () => {
       document.removeEventListener('mousedown', keepFocus, true);
       window.removeEventListener('keydown', onKey);
+      document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('storage', storage);
+      window.removeEventListener('pagehide', pageHide);
+      window.removeEventListener('keydown', fileKey, true);
       window.removeEventListener('beforeunload', save);
     };
   }, []);
 
   const splitDrag = (axis: 'h' | 'v') => (e: React.PointerEvent) => {
     const start = axis === 'h' ? e.clientY : e.clientX;
-    const base = axis === 'h' ? tlH : sideW;
+    const panel = document.querySelector(axis === 'h' ? '.timeline' : '.side')!;
+    const base = axis === 'h' ? panel.clientHeight + 2 : panel.clientWidth + 2;
     (e.target as HTMLElement).setPointerCapture(e.pointerId);
     const move = (ev: PointerEvent) => {
       const d = (axis === 'h' ? ev.clientY : ev.clientX) - start;
-      if (axis === 'h') setTlH(Math.min(900, Math.max(140, base - d)));
-      else setSideW(Math.min(800, Math.max(260, base - d)));
+      if (axis === 'h') setTlH(Math.max(140, Math.min(900, window.innerHeight - 310, base - d)));
+      else setSideW(Math.max(300, Math.min(800, window.innerWidth - 480, base - d)));
     };
     const up = () => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
   };
 
   const onDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     dragDepth.current = 0;
     setDropHint(false);
+    if (dialog) return;
     const f = e.dataTransfer.files?.[0];
     if (!f) return;
     const name = f.name.toLowerCase();
     if (name.endsWith('.svg')) importSvgFile(f, undefined);
     else if (name.endsWith('.json')) openProjectFile(f);
-    else if (name.endsWith('.txt') || name.endsWith('.bas')) {
-      setImportText(await f.text());
-      setImportName(f.name.replace(/\.(bas\.)?txt$/i, '').replace(/\.bas$/i, ''));
-      setState({ dialog: 'import' });
+    else if (/\.(txt|bas|lrc|srt)$/.test(name)) {
+      try {
+        const source = await readSource(f);
+        if (getState().dialog) return;
+        setImportText(source);
+        setImportName(f.name);
+        setState({ dialog: 'import' });
+      } catch {
+        toast('无法读取文件，请另存为 UTF-8 或直接粘贴文本', 'error');
+      }
     } else if (f.type.startsWith('video/') || f.type.startsWith('audio/')) {
-      const old = getState().video.url;
-      if (old) URL.revokeObjectURL(old);
-      setState({ video: { ...getState().video, url: URL.createObjectURL(f), name: f.name, duration: 0 } });
-      toast(`已载入参考视频 ${f.name}`, 'ok');
+      loadReference(f);
     } else toast('不支持的文件类型：' + f.name, 'warn');
   };
 
   return (
     <div
-      className="app"
+      className={'app' + (largePreview ? ' large-preview' : '')}
+      data-panel={mobilePanel}
       style={{ ['--tl-h' as string]: tlH + 'px', ['--side-w' as string]: sideW + 'px' }}
       onDragEnter={(e) => {
-        if (!e.dataTransfer.types.includes('Files')) return;
+        if (dialog || !e.dataTransfer.types.includes('Files')) return;
         dragDepth.current++;
         setDropHint(true);
       }}
@@ -352,31 +441,42 @@ export function App() {
       onDragOver={(e) => e.preventDefault()}
       onDrop={onDrop}
     >
-      <Toolbar />
+      <Toolbar onResetLayout={() => {
+        setTlH(278);
+        setSideW(360);
+        setState({ mobilePanel: 'timeline', rightTab: 'props' });
+        toast('已恢复默认面板布局', 'ok');
+      }} />
       <Viewer />
-      <div className="splitter-v" onPointerDown={splitDrag('v')} />
+      <div className="splitter-v" title="拖动改变宽度，双击恢复默认" onDoubleClick={() => setSideW(360)} onPointerDown={splitDrag('v')} />
       <div className="panel side">
         <div className="tabs">
-          <button className={'tab' + (rightTab === 'props' ? ' active' : '')} onClick={() => setState({ rightTab: 'props' })}>
-            属性
+          <button className={'tab mobile-only' + (mobilePanel === 'timeline' ? ' active' : '')} onClick={() => setState({ mobilePanel: 'timeline' })}>
+            <Icon name="timeline" size={15} /> 时间轴
           </button>
-          <button className={'tab' + (rightTab === 'code' ? ' active' : '')} onClick={() => setState({ rightTab: 'code' })}>
-            <Icon name="code" size={12} /> 代码
+          <button className={'tab side-tab' + (rightTab === 'props' ? ' active' : '')} onClick={() => setState({ mobilePanel: 'side', rightTab: 'props' })}>
+            <Icon name="sliders" size={15} /> 属性
+          </button>
+          <button className={'tab side-tab' + (rightTab === 'code' ? ' active' : '')} onClick={() => setState({ mobilePanel: 'side', rightTab: 'code' })}>
+            <Icon name="code" size={15} /> 代码
             {problems > 0 && <span className={'badge' + (hasError ? ' err' : '')}>{problems}</span>}
           </button>
         </div>
         <div className="side-body">{rightTab === 'props' ? <Inspector /> : <CodePanel />}</div>
       </div>
-      <div className="splitter-h" onPointerDown={splitDrag('h')} />
+      <div className="splitter-h" title="拖动改变高度，双击恢复默认" onDoubleClick={() => setTlH(278)} onPointerDown={splitDrag('h')} />
       <Timeline />
       {dialog === 'import' && <ImportDialog initial={importText} initialName={importName} />}
+      {dialog === 'drafts' && <DraftDialog onSave={saveProjectFile} />}
+      {dialog === 'find' && <FindDialog />}
+      {dialog === 'queue' && <QueueDialog />}
       {dialog === 'comp' && <CompDialog />}
       {dialog === 'help' && <HelpDialog />}
       <Toasts />
       {dropHint && (
         <div className="modal-back" style={{ pointerEvents: 'none' }}>
           <div className="modal" style={{ width: 420, padding: 24, textAlign: 'center' }}>
-            松开以导入：SVG → 图形图层，.json → 工程，.txt → BAS 代码，视频/音频 → 参考视频
+            松开以导入工程、BAS、SVG、LRC、SRT 或参考音视频
           </div>
         </div>
       )}

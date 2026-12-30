@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { fmtNum } from '../bas/format';
 import { formatSec, formatTime, parseKeyTimeInput, parseMsInput, parseTimeInput } from '../model/time';
@@ -241,7 +241,10 @@ export function TextArea({
       onFocus={() => (key.current = newGesture('area'))}
       onChange={(e) => onChange(e.target.value, key.current)}
       onBlur={() => endMerge()}
-      onKeyDown={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        if (!e.nativeEvent.isComposing && (e.key === 'Escape' || (e.key === 'Enter' && (e.ctrlKey || e.metaKey)))) e.currentTarget.blur();
+        e.stopPropagation();
+      }}
     />
   );
 }
@@ -336,6 +339,7 @@ export function MenuPopup({ x, y, items, onClose }: { x: number; y: number; item
     const el = ref.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
+    el.querySelector<HTMLElement>('button:not(:disabled)')?.focus({ preventScroll: true });
     setPos({
       x: Math.max(4, Math.min(x, window.innerWidth - r.width - 4)),
       y: Math.max(4, Math.min(y, window.innerHeight - r.height - 4)),
@@ -362,7 +366,16 @@ export function MenuPopup({ x, y, items, onClose }: { x: number; y: number; item
     };
   }, [onClose]);
   return createPortal(
-    <div ref={ref} className="menu" style={{ left: pos.x, top: pos.y }} onContextMenu={(e) => e.preventDefault()}>
+    <div ref={ref} className="menu" style={{ left: pos.x, top: pos.y }} onContextMenu={(e) => e.preventDefault()}
+      onKeyDown={(e) => {
+        if (e.key === 'Tab') { onClose(); return; }
+        if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
+        e.preventDefault();
+        const options = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+        const i = options.findIndex((item) => item === document.activeElement);
+        const next = e.key === 'Home' ? 0 : e.key === 'End' ? options.length - 1 : i + (e.key === 'ArrowUp' ? -1 : 1);
+        options[(next + options.length) % options.length]?.focus();
+      }}>
       {items.map((it, i) =>
         it.sep ? (
           <div key={i} className="menu-sep" />
@@ -402,6 +415,7 @@ export function MenuButton({ label, icon, items, title }: { label?: ReactNode; i
     <>
       <button
         className={'btn' + (label ? '' : ' icon')}
+        aria-expanded={!!node}
         title={title}
         onClick={(e) => {
           const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
@@ -423,19 +437,42 @@ export function MenuButton({ label, icon, items, title }: { label?: ReactNode; i
 
 export function Modal({
   title,
+  dismissOutside = true,
   onClose,
   children,
   footer,
   width,
 }: {
   title: ReactNode;
+  dismissOutside?: boolean;
   onClose: () => void;
   children: ReactNode;
   footer?: ReactNode;
   width?: number;
 }) {
+  const titleId = useId();
+  const body = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const previouslyFocused = document.activeElement;
+    const modal = body.current!;
+    if (!modal.contains(previouslyFocused)) modal.focus({ preventScroll: true });
+    return () => {
+      if (previouslyFocused instanceof HTMLElement && previouslyFocused.isConnected) previouslyFocused.focus({ preventScroll: true });
+    };
+  }, []);
   useEffect(() => {
     const esc = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      if (e.key === 'Tab' && body.current) {
+        const items = Array.from(body.current.querySelectorAll<HTMLElement>('button, input, textarea, select, [tabindex="0"]'))
+          .filter((el) => !el.matches(':disabled') && el.getClientRects().length);
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (first && (document.activeElement === body.current || document.activeElement === (e.shiftKey ? first : last))) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        }
+      }
       if (e.key === 'Escape') {
         e.stopPropagation();
         onClose();
@@ -445,10 +482,10 @@ export function Modal({
     return () => window.removeEventListener('keydown', esc, true);
   }, [onClose]);
   return createPortal(
-    <div className="modal-back" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" style={width ? { width: `min(${width}px, calc(100vw - 40px))` } : undefined} onKeyDown={(e) => e.stopPropagation()}>
+    <div className="modal-back" onPointerDown={(e) => dismissOutside && e.target === e.currentTarget && onClose()}>
+      <div role="dialog" aria-modal="true" aria-labelledby={titleId} className="modal" ref={body} tabIndex={-1} style={width ? { width: `min(${width}px, calc(100vw - 40px))` } : undefined} onKeyDown={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          {title}
+          <span id={titleId}>{title}</span>
           <span className="spacer" />
           <button className="btn icon" onClick={onClose} title="关闭">
             <Icon name="close" />

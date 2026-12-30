@@ -41,6 +41,7 @@ import {
   type KeySnapshot,
 } from '../store/actions';
 import { seekWhilePlaying, togglePlay } from '../store/playback';
+import { clearRange, markRange, previewSelection, selectionRange } from '../store/navigation';
 import { endMerge, getState, setState, toast, useStudio, type KeyRef } from '../store/store';
 import { copyDanmakuCode } from './CodePanel';
 import { Icon } from './icons';
@@ -50,7 +51,7 @@ import { MsField, newGesture, useMenu, type MenuEntry } from './widgets';
 export const LAYER_COLOR = (l: Layer) =>
   l.isNull ? 'var(--null-layer)' : l.type === 'text' ? 'var(--text-layer)' : l.type === 'path' ? 'var(--path-layer)' : 'var(--button-layer)';
 
-const DM_COLORS = ['#6c63d9', '#2f9f8f', '#c76b3c', '#a552bd', '#3f8cc9', '#b8922a', '#c2486a', '#5c9c3e'];
+const DM_COLORS = ['#ad99ff', '#48dabd', '#fa9e72', '#dd8bd5', '#6bbdf7', '#eec55b', '#f57e97', '#a0d36a'];
 export const DANMAKU_COLOR = (i: number) => DM_COLORS[i % DM_COLORS.length];
 
 /** 轨道区左侧留白，让 0 秒处的关键帧完整可见 */
@@ -82,7 +83,9 @@ function pickStep(pxPerSec: number): [number, number] {
       return [s, minor];
     }
   }
-  return [60000, 10000];
+  let major = 120000;
+  while (major * pxPerSec / 1000 < 72) major *= 2;
+  return [major, major / 6];
 }
 
 function tickLabel(ms: number, major: number) {
@@ -140,9 +143,35 @@ function TimeDisplay() {
 function PlayButton() {
   const playing = useStudio((s) => s.playing);
   return (
-    <button className="btn icon" title="播放 / 暂停（空格）" onClick={togglePlay}>
+    <button className="btn icon play-control" title="播放 / 暂停（空格）" onClick={togglePlay}>
       <Icon name={playing ? 'pause' : 'play'} />
     </button>
+  );
+}
+
+function RangeControl({ onFit }: { onFit: () => void }) {
+  const range = useStudio((s) => s.range);
+  const { open, node } = useMenu();
+  const span = range && formatTime(range.start) + ' – ' + formatTime(range.end);
+  return (
+    <>
+      <button className={'btn small range-toggle' + (range ? ' on' : '')} aria-pressed={!!range}
+        title={span ? '预览区间 ' + span : '设置预览区间（I / O），Shift+空格预览所选'}
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          open(r.left, r.bottom + 4, [
+            { heading: span || '设置预览区间' },
+            { label: '预览选中的图层或弹幕', kbd: 'Shift+空格', disabled: !selectionRange(), onClick: previewSelection },
+            { label: '放大所选片段', disabled: !selectionRange() && !range, onClick: onFit },
+            { label: '指针处设为起点', kbd: 'I', onClick: () => markRange('start') },
+            { label: '指针处设为终点', kbd: 'O', onClick: () => markRange('end') },
+            { label: '清除区间', kbd: 'Alt+O', disabled: !range, onClick: clearRange },
+          ]);
+        }}>
+        <Icon name="range" /><span>区间</span>
+      </button>
+      {node}
+    </>
   );
 }
 
@@ -186,6 +215,7 @@ function KeyTimeTools({ refs }: { refs: KeyRef[] }) {
 
 function Ruler({ width }: { width: number }) {
   const pxPerSec = useStudio((s) => s.pxPerSec);
+  const range = useStudio((s) => s.range);
   const viewStart = useStudio((s) => s.viewStart);
   const duration = useStudio((s) => s.project.comp.duration);
   const ref = useRef<HTMLCanvasElement>(null);
@@ -205,13 +235,23 @@ function Ruler({ width }: { width: number }) {
     const [major, minor] = pickStep(pxPerSec);
     const x = (t: number) => ((t - viewStart) * pxPerSec) / 1000 + LEFT_PAD;
     const endX = x(duration);
+    if (range) {
+      const left = x(range.start);
+      const w = x(range.end) - left;
+      g.fillStyle = 'rgba(99,221,246,.16)';
+      g.fillRect(left, 0, w, 25);
+      g.fillStyle = '#63ddf6';
+      g.fillRect(left, 0, w, 2);
+      g.fillRect(left, 0, 2, 25);
+      g.fillRect(left + w - 2, 0, 2, 25);
+    }
     if (endX < width) {
       g.fillStyle = 'rgba(0,0,0,.28)';
       g.fillRect(Math.max(0, endX), 0, width - endX, 25);
     }
     g.strokeStyle = '#4a5059';
-    g.fillStyle = '#8f96a0';
-    g.font = '10px Consolas, monospace';
+    g.fillStyle = '#a6b2c4';
+    g.font = '11px Consolas, monospace';
     g.textBaseline = 'top';
     const t0 = Math.floor(viewStart / minor) * minor;
     const t1 = viewStart + (width * 1000) / pxPerSec;
@@ -225,7 +265,7 @@ function Ruler({ width }: { width: number }) {
       if (isMajor) g.fillText(tickLabel(t, major), xx + 3, 3);
     }
     g.stroke();
-  }, [width, pxPerSec, viewStart, duration]);
+  }, [width, pxPerSec, viewStart, duration, range]);
 
   const timeAt = (clientX: number) => {
     const r = ref.current!.getBoundingClientRect();
@@ -261,11 +301,14 @@ function CTI({ width }: { width: number }) {
   const viewStart = useStudio((s) => s.viewStart);
   const playing = useStudio((s) => s.playing);
   const x = ((time - viewStart) * pxPerSec) / 1000 + LEFT_PAD;
-  // 播放时时间指针跑出可视范围就翻页
+  // 跳转到视野外时自动翻页，单独平移视野时则保留用户选取的位置。
+  const last = useRef({ time: -1, width: 0 });
   useEffect(() => {
-    if (!playing || width <= 0) return;
-    if (x > width - 10 || x < 0) setState({ viewStart: Math.max(0, time - 200) });
-  }, [x, playing, width, time]);
+    const changed = time !== last.current.time || width !== last.current.width;
+    last.current = { time, width };
+    if ((!changed && !playing) || width <= 40) return;
+    if (x > width - 8 || x < 0) setState({ viewStart: Math.max(0, time - (width * 200) / pxPerSec) });
+  }, [x, playing, width, time, pxPerSec]);
   if (x < -2 || x > width + 2) return null;
   return (
     <div className="cti" style={{ left: x }}>
@@ -309,15 +352,15 @@ const DanmakuLeft = memo(function DanmakuLeft({ dm, index, selected, expanded }:
     const items: MenuEntry[] = [
       { label: '复制这条弹幕的代码', onClick: () => copyDanmakuCode(dm.id) },
       { sep: true },
-      { label: '重命名', kbd: '双击', onClick: () => setRenaming(dm.name) },
-      { label: '出现时间设为时间指针', onClick: () => setDanmakuStart(dm.id, getState().time) },
+      { label: '重命名', kbd: '双击', disabled: dm.locked, onClick: () => setRenaming(dm.name) },
+      { label: '出现时间设为时间指针', disabled: dm.locked, onClick: () => setDanmakuStart(dm.id, getState().time) },
       { label: '复制弹幕', onClick: () => duplicateDanmaku(dm.id) },
       { label: expanded ? '收起' : '展开图层', onClick: () => toggleExpand(dm.id) },
       { sep: true },
       { label: dm.enabled ? '隐藏（不预览）' : '显示', onClick: () => updateDanmaku(dm.id, { enabled: !dm.enabled }) },
       { label: dm.locked ? '解锁' : '锁定', onClick: () => updateDanmaku(dm.id, { locked: !dm.locked }) },
       { sep: true },
-      { label: '删除这条弹幕', kbd: 'Delete', onClick: () => deleteDanmakus([dm.id]) },
+      { label: '删除这条弹幕', disabled: dm.locked || dm.layers.some((l) => l.locked), kbd: 'Delete', onClick: () => deleteDanmakus([dm.id]) },
     ];
     open(x, y, items);
   };
@@ -331,7 +374,7 @@ const DanmakuLeft = memo(function DanmakuLeft({ dm, index, selected, expanded }:
         }}
         onDoubleClick={(e) => {
           if ((e.target as HTMLElement).closest('button,select,input')) return;
-          setRenaming(dm.name);
+          if (!dm.locked) setRenaming(dm.name);
         }}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -364,15 +407,15 @@ const DanmakuLeft = memo(function DanmakuLeft({ dm, index, selected, expanded }:
             </>
           )}
         </span>
-        <button className={'sw' + (dm.enabled ? ' on' : '')} title="显示 / 隐藏这条弹幕（隐藏的不预览）" onClick={() => updateDanmaku(dm.id, { enabled: !dm.enabled })}>
+        <button className={'sw' + (dm.enabled ? ' on' : '')} title="显示 / 隐藏这条弹幕（隐藏的不预览、不导出）" onClick={() => updateDanmaku(dm.id, { enabled: !dm.enabled })}>
           <Icon name={dm.enabled ? 'eye' : 'eyeOff'} />
         </button>
-        <button className={'sw' + (dm.locked ? ' on' : '')} title="锁定（不能在画面和时间轴上拖动）" onClick={() => updateDanmaku(dm.id, { locked: !dm.locked })}>
+        <button className={'sw' + (dm.locked ? ' on' : '')} title={dm.locked ? '解锁弹幕' : '锁定弹幕及所有图层'} onClick={() => updateDanmaku(dm.id, { locked: !dm.locked })}>
           <Icon name={dm.locked ? 'lock' : 'unlock'} />
         </button>
-        <span className="dm-start" title="出现时间（视频时间）">
-          {(dm.start / 1000).toFixed(3)}s
-        </span>
+        <button className="dm-start" title={'跳至出现时间（' + dm.start + 'ms）'} onClick={() => { selectDanmaku(dm.id); setTime(dm.start); }}>
+          {formatTime(dm.start)}
+        </button>
       </div>
       {node}
     </div>
@@ -438,11 +481,11 @@ const LayerLeft = memo(function LayerLeft({
           if ((e.target as HTMLElement).closest('button,select,input')) return;
           if (e.button !== 0) return;
           selectLayer(layer.id, e.shiftKey || e.ctrlKey ? 'toggle' : getState().selLayers.includes(layer.id) ? 'add' : 'replace');
-          onReorderStart(e, dm.id, layer.id, index);
+          if (!dm.locked && !layer.locked) onReorderStart(e, dm.id, layer.id, index);
         }}
         onDoubleClick={(e) => {
           if ((e.target as HTMLElement).closest('button,select,input')) return;
-          setRenaming(layer.name);
+          if (!dm.locked && !layer.locked) setRenaming(layer.name);
         }}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -475,14 +518,15 @@ const LayerLeft = memo(function LayerLeft({
             </>
           )}
         </span>
-        <button className={'sw' + (layer.enabled ? ' on' : '')} title="显示 / 隐藏（隐藏的图层不导出）" onClick={() => updateLayer(layer.id, { enabled: !layer.enabled })}>
+        <button className={'sw' + (layer.enabled ? ' on' : '')} disabled={dm.locked} title="显示 / 隐藏（隐藏的图层不导出）" onClick={() => updateLayer(layer.id, { enabled: !layer.enabled })}>
           <Icon name={layer.enabled ? 'eye' : 'eyeOff'} />
         </button>
-        <button className={'sw' + (layer.locked ? ' on' : '')} title="锁定" onClick={() => updateLayer(layer.id, { locked: !layer.locked })}>
+        <button className={'sw' + (layer.locked ? ' on' : '')} title={layer.locked ? '解锁图层' : '锁定图层'} disabled={dm.locked} onClick={() => updateLayer(layer.id, { locked: !layer.locked })}>
           <Icon name={layer.locked ? 'lock' : 'unlock'} />
         </button>
         <select
           className="sel parent-sel"
+          disabled={dm.locked || layer.locked}
           data-parent-sel={layer.id}
           value={layer.parentId ?? ''}
           title="父级（同一条弹幕里的文本图层）"
@@ -533,6 +577,7 @@ function PropLeft({ dm, layer, spec, selected }: { dm: Danmaku; layer: Layer; sp
     <div className={'tl-row prop' + (selected ? ' sel' : '')}>
       <div className="prop-left">
         <button
+          disabled={dm.locked || layer.locked}
           className={'stopwatch' + (animated ? ' on' : '')}
           title={animated ? '关闭码表（删除全部关键帧）' : '开启码表（在当前时间建关键帧）'}
           onClick={() => toggleStopwatch(layer.id, spec.id)}
@@ -548,7 +593,7 @@ function PropLeft({ dm, layer, spec, selected }: { dm: Danmaku; layer: Layer; sp
           <button className="btn" disabled={!prev} title="上一个关键帧" onClick={() => prev && setTime(dm.start + prev.t)}>
             <Icon name="prevFrame" size={12} />
           </button>
-          <button className={'btn' + (onKey ? ' has' : '')} title="在当前时间添加/删除关键帧" onClick={() => toggleKeyAtTime(layer.id, spec.id)}>
+          <button className={'btn' + (onKey ? ' has' : '')} disabled={dm.locked || layer.locked} title="在当前时间添加/删除关键帧" onClick={() => toggleKeyAtTime(layer.id, spec.id)}>
             <Icon name={onKey ? 'diamondFill' : 'diamond'} size={11} />
           </button>
           <button className="btn" disabled={!next} title="下一个关键帧" onClick={() => next && setTime(dm.start + next.t)}>
@@ -590,9 +635,9 @@ function DanmakuTrack({ dm, index, selected, ctx }: { dm: Danmaku; index: number
   return (
     <div className={'tl-row dm' + (selected ? ' sel' : '')}>
       <div
-        className={'dm-bar' + (selected ? ' sel' : '') + (dm.locked ? ' locked' : '') + (dm.enabled ? '' : ' disabled')}
+        className={'dm-bar' + (x1 - x0 < 42 ? ' short' : '') + (selected ? ' sel' : '') + (dm.locked ? ' locked' : '') + (dm.enabled ? '' : ' disabled')}
         data-dm-bar={dm.id}
-        style={{ left: x0, width: Math.max(6, x1 - x0), background: DANMAKU_COLOR(index) }}
+        style={{ left: x0, width: Math.max(6, x1 - x0), ['--track' as string]: DANMAKU_COLOR(index) }}
         title={`${dm.name}  出现 ${formatTime(dm.start)}（${dm.start}ms）→ ${formatTime(dm.start + len)}；拖动改出现时间，双击展开`}
         onPointerDown={(e) => {
           if (e.button !== 0) return;
@@ -617,7 +662,7 @@ function DanmakuTrack({ dm, index, selected, ctx }: { dm: Danmaku; index: number
         onDoubleClick={() => toggleExpand(dm.id)}
       >
         {dm.name}
-        <span className="dm-bar-time">{(dm.start / 1000).toFixed(3)}s</span>
+        <span className="dm-bar-time">{formatTime(dm.start)}</span>
       </div>
     </div>
   );
@@ -694,14 +739,14 @@ function LayerTrack({ dm, layer, selected, expanded, ctx, selKeyIds, onKeyDown, 
     <div className={'tl-row' + (selected ? ' sel' : '')}>
       <div
         data-layer-bar={layer.id}
-        className={'layer-bar' + (selected ? ' sel' : '') + (layer.locked || dm.locked ? ' locked' : '') + (layer.enabled ? '' : ' disabled')}
-        style={{ left: x0, width: Math.max(3, x1 - x0), background: LAYER_COLOR(layer) }}
+        className={'layer-bar' + (x1 - x0 < 42 ? ' short' : '') + (selected ? ' sel' : '') + (layer.locked || dm.locked ? ' locked' : '') + (layer.enabled ? '' : ' disabled')}
+        style={{ left: x0, width: Math.max(3, x1 - x0), ['--track' as string]: LAYER_COLOR(layer) }}
         onPointerDown={(e) => onDown(e, 'move')}
         onPointerMove={onMove}
         onPointerUp={onUp}
         title={`${layer.name}  ${formatTime(dm.start + layer.inPoint)} → ${formatTime(dm.start + layer.outPoint)}`}
       >
-        {layer.note || layer.name}
+        {layer.note || (!layer.isNull && String(layer.props.content?.v ?? layer.props.text?.v ?? '').trim()) || layer.name}
         {!layer.locked && !dm.locked && (
           <>
             {/* 指针捕获在把手上，move/up 事件冒泡到图层条统一处理 */}
@@ -794,6 +839,9 @@ export function Timeline() {
   const rightRef = useRef<HTMLDivElement>(null);
   const hbarRef = useRef<HTMLDivElement>(null);
   const [rightW, setRightW] = useState(800);
+  const visible = rightW > 0;
+  const [animatedOnly, setAnimatedOnly] = useState(false);
+  const pan = useRef<{ pointer: number; x: number; start: number } | null>(null);
   const [marquee, setMarquee] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const [drop, setDrop] = useState<{ layerId: string; where: 'before' | 'after' } | null>(null);
   const keyDrag = useRef<{
@@ -819,31 +867,54 @@ export function Timeline() {
     return () => ro.disconnect();
   }, []);
 
+  // 恢复长工程、查找、从预览选层或切回窄屏时间轴时，让列表跟上选中行。
+  // 拖关键帧、框选或滚动时间轴时不改变纵向位置。
+  const selectingKeys = selKeys.length > 0;
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !visible || !selDanmaku || selectingKeys || selLayers.length > 1) return;
+    const row = el.querySelector('.tl-left [data-layer-id].sel') ??
+      Array.from(el.querySelectorAll<HTMLElement>('.tl-left [data-dm-row]')).find((r) => r.dataset.dmRow === selDanmaku);
+    row?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [selDanmaku, selLayers, selectingKeys, visible]);
+
   const ctx: TrackCtx = { x: (t) => ((t - viewStart) * pxPerSec) / 1000 + LEFT_PAD, pxPerSec };
-  const totalW = Math.max(rightW, ((duration * 1.1) / 1000) * pxPerSec);
+  const totalW = Math.max(rightW, (duration / 1000) * pxPerSec + LEFT_PAD + 30);
 
   // 横向滚动条与 viewStart 同步
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = hbarRef.current;
-    if (!el) return;
-    const want = (viewStart * pxPerSec) / 1000;
+    if (!el || !rightW) return;
+    const max = ((totalW - rightW) * 1000) / pxPerSec;
+    if (viewStart > max + 0.5) setState({ viewStart: max });
+    const want = (Math.min(max, viewStart) * pxPerSec) / 1000;
     if (Math.abs(el.scrollLeft - want) > 1) el.scrollLeft = want;
-  }, [viewStart, pxPerSec]);
+  }, [viewStart, pxPerSec, rightW, totalW]);
 
   const setZoom = (pps: number, anchorClientX?: number) => {
     const s = getState();
-    const v = Math.min(3000, Math.max(2, pps));
+    const v = Math.min(3000, Math.max(0.01, pps));
     let start = s.viewStart;
     if (anchorClientX !== undefined && rightRef.current) {
       const r = rightRef.current.getBoundingClientRect();
       const px = anchorClientX - r.left - LEFT_PAD;
       const tAt = s.viewStart + (px * 1000) / s.pxPerSec;
       start = tAt - (px * 1000) / v;
+    } else {
+      const x = (s.time - start) * s.pxPerSec / 1000;
+      if (x >= 0 && x <= rightW) start = s.time - x * 1000 / v;
     }
     setState({ pxPerSec: v, viewStart: Math.max(0, start) });
   };
-  const fit = () => {
-    const pps = Math.max(2, (rightW - LEFT_PAD - 30) / (duration / 1000));
+  const fit = (selection = false) => {
+    const span = selection && (selectionRange() ?? getState().range);
+    if (span) {
+      const length = span.end - span.start;
+      const pxPerSec = Math.min(3000, Math.max(0.01, (rightW - LEFT_PAD - 20) * 800 / length));
+      setState({ pxPerSec, viewStart: Math.max(0, span.start - length / 8) });
+      return;
+    }
+    const pps = Math.min(3000, Math.max(0.01, (rightW - LEFT_PAD - 30) / (duration / 1000)));
     setState({ pxPerSec: pps, viewStart: 0 });
   };
 
@@ -946,9 +1017,14 @@ export function Timeline() {
     openMenu(e.clientX, e.clientY, items);
   };
 
-  // ---- 框选 ----
+  // ---- 鼠标框选，触屏在空白轨道横向平移 ----
   const onTrackDown = (e: React.PointerEvent) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || !e.isPrimary) return;
+    if (e.pointerType === 'touch') {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      pan.current = { pointer: e.pointerId, x: e.clientX, start: viewStart };
+      return;
+    }
     const r = rightRef.current!.getBoundingClientRect();
     const x = e.clientX - r.left;
     const y = e.clientY - r.top;
@@ -956,11 +1032,22 @@ export function Timeline() {
     setMarquee({ x0: x, y0: y, x1: x, y1: y });
   };
   const onTrackMove = (e: React.PointerEvent) => {
+    const drag = pan.current;
+    if (drag && e.pointerId === drag.pointer) {
+      const diff = drag.x - e.clientX;
+      if (Math.abs(diff) > 3) setState({ viewStart: Math.max(0, drag.start + diff * 1000 / pxPerSec) });
+      return;
+    }
     if (!marquee) return;
     const r = rightRef.current!.getBoundingClientRect();
     setMarquee({ ...marquee, x1: e.clientX - r.left, y1: e.clientY - r.top });
   };
   const onTrackUp = (e: React.PointerEvent) => {
+    if (pan.current?.pointer === e.pointerId) {
+      if (Math.abs(pan.current.x - e.clientX) <= 3) setState({ selKeys: [] });
+      pan.current = null;
+      return;
+    }
     if (!marquee) return;
     const m = marquee;
     setMarquee(null);
@@ -1067,7 +1154,7 @@ export function Timeline() {
       rightRows.push(<LayerTrack key={l.id} dm={dm} layer={l} selected={sel} expanded={exp} ctx={ctx} selKeyIds={selKeyIds} onKeyDown={onKeyDown} onKeyMenu={onKeyMenu} />);
       if (!exp) return;
       for (const spec of PROPS[l.type]) {
-        if (!spec.anim) continue;
+        if (!spec.anim || (animatedOnly && !l.props[spec.id]?.keys?.length)) continue;
         leftRows.push(<PropLeft key={l.id + spec.id} dm={dm} layer={l} spec={spec} selected={sel} />);
         rightRows.push(
           <PropTrack key={l.id + spec.id} dm={dm} layer={l} spec={spec} selected={sel} ctx={ctx} selKeyIds={selKeyIds} onKeyDown={onKeyDown} onKeyMenu={onKeyMenu} />,
@@ -1082,10 +1169,10 @@ export function Timeline() {
     <div className="panel timeline">
       <div className="tl-toolbar">
         <TimeDisplay />
-        <button className="btn icon" title="到开头（Home）" onClick={() => setTime(0)}>
+        <button className="btn icon long-jump" title="到开头（Home）" onClick={() => setTime(0)}>
           <Icon name="first" />
         </button>
-        <button className="btn icon" title="上一个关键帧（J）" onClick={gotoPrevKey}>
+        <button className="btn icon long-jump" title="上一个关键帧（J）" onClick={gotoPrevKey}>
           <Icon name="prevKey" />
         </button>
         <button className="btn icon" title="上一帧（PageUp）" onClick={() => stepFrames(-1)}>
@@ -1095,20 +1182,21 @@ export function Timeline() {
         <button className="btn icon" title="下一帧（PageDown）" onClick={() => stepFrames(1)}>
           <Icon name="nextFrame" />
         </button>
-        <button className="btn icon" title="下一个关键帧（K）" onClick={gotoNextKey}>
+        <button className="btn icon long-jump" title="下一个关键帧（K）" onClick={gotoNextKey}>
           <Icon name="nextKey" />
         </button>
-        <button className="btn icon" title="到结尾（End）" onClick={() => setTime(duration)}>
+        <button className="btn icon long-jump" title="到结尾（End）" onClick={() => setTime(duration)}>
           <Icon name="last" />
         </button>
         <span className="sep" />
         <button className={'btn small' + (loop ? ' on' : '')} title="循环播放" onClick={() => setState({ loop: !loop })}>
           <Icon name="loop" />
-          循环
+          <span>循环</span>
         </button>
+        <RangeControl onFit={() => fit(true)} />
         <button className={'btn small' + (snap ? ' on' : '')} title="拖动时吸附到帧" onClick={() => setState({ snap: !snap })}>
           <Icon name="magnet" />
-          吸附
+          <span>吸附</span>
         </button>
         <span className="spacer" />
         {selKeys.length > 0 && <span className="muted tl-selection" title="右键关键帧可改缓动">已选 {selKeys.length} 个关键帧</span>}
@@ -1120,12 +1208,12 @@ export function Timeline() {
           aria-label="缩放时间轴"
           min={0}
           max={1000}
-          value={Math.round((Math.log(pxPerSec / 2) / Math.log(3000 / 2)) * 1000)}
-          onChange={(e) => setZoom(2 * Math.pow(3000 / 2, Number(e.target.value) / 1000))}
+          value={Math.round((Math.log(pxPerSec / 0.01) / Math.log(3000 / 0.01)) * 1000)}
+          onChange={(e) => setZoom(0.01 * Math.pow(3000 / 0.01, Number(e.target.value) / 1000))}
         />
-        <button className="btn small" title="整个时间轴放进视野" onClick={fit}>
+        <button className="btn small" title="整个时间轴放进视野，Shift+单击放大所选片段" onClick={(e) => fit(e.shiftKey)}>
           <Icon name="fit" />
-          适配
+          <span>适配</span>
         </button>
       </div>
       <div className="tl-scroll" ref={scrollRef} onWheel={onWheel}>
@@ -1134,9 +1222,21 @@ export function Timeline() {
             <div className={'tl-head' + (selKeys.length ? ' key-time' : '')}>
               {selKeys.length ? <KeyTimeTools refs={selKeys} /> : (
                 <>
-                  <span title="同一条弹幕里，上面的图层显示在上层">弹幕 › 图层</span>
+                  <span className="track-tools">
+                    <button className="btn small icon" title="折叠或展开全部弹幕" onClick={() => {
+                      const open = !danmakus.some((d) => expanded[d.id]);
+                      setState({ expanded: Object.fromEntries(danmakus.map((d) => [d.id, open])) });
+                    }}><Icon name="collapse" /></button>
+                    <button className="btn small" title="搜索弹幕、图层、备注和文字（Ctrl+F）" onClick={() => setState({ dialog: 'find' })}>
+                      <Icon name="find" />查找
+                    </button>
+                    <button className={'btn small icon only-keys' + (animatedOnly ? ' on' : '')}
+                      aria-pressed={animatedOnly} title="展开图层时只显示已有关键帧的属性" onClick={() => setAnimatedOnly(!animatedOnly)}>
+                      <Icon name={animatedOnly ? 'diamondFill' : 'diamond'} />
+                    </button>
+                  </span>
                   <span>开关</span>
-                  <span>出现/父级</span>
+                  <span>时间 / 父级</span>
                 </>
               )}
             </div>
@@ -1149,7 +1249,7 @@ export function Timeline() {
             onPointerDown={onTrackDown}
             onPointerMove={(e) => (keyDrag.current ? onKeyMove(e) : onTrackMove(e))}
             onPointerUp={(e) => (keyDrag.current ? onKeyUp(e) : onTrackUp(e))}
-            onPointerCancel={(e) => (keyDrag.current ? onKeyUp(e) : setMarquee(null))}
+            onPointerCancel={(e) => { pan.current = null; if (keyDrag.current) onKeyUp(e); else setMarquee(null); }}
           >
             <div className="tl-head" onPointerDown={(e) => e.stopPropagation()}>
               <Ruler width={rightW} />
@@ -1183,7 +1283,7 @@ export function Timeline() {
             if (Math.abs(v - getState().viewStart) > 1) setState({ viewStart: v });
           }}
         >
-          <div style={{ width: totalW + rightW, height: 1 }} />
+          <div style={{ width: 'calc(100% + ' + (totalW - rightW) + 'px)', height: 1 }} />
         </div>
       </div>
       {menuNode}

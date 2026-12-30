@@ -138,8 +138,10 @@ export function sortedIndex(danmakus: Danmaku[], start: number): number {
 /** 一个演示用的小工程：两条弹幕，标题淡入、移动并变色，副标题 1 秒后出现 */
 export function createDemoProject(): Project {
   const p = createProject('示例工程');
+  p.comp.background = '#101932';
+  p.comp.duration = 6000;
   const title = createLayer('text', [], 6000, {
-    props: { content: 'BAS Studio', fontSize: 7, color: 0x00a1d6 },
+    props: { content: 'BAS Studio', fontSize: 9.4, fontFamily: 'Arial', textShadow: 0, color: 0x60f2ec },
   });
   title.name = 'title';
   title.props.position.keys = [
@@ -151,12 +153,13 @@ export function createDemoProject(): Project {
     { id: uid('K'), t: 600, v: 1, ease: { kind: 'linear' } },
   ];
   title.props.color.keys = [
-    { id: uid('K'), t: 1200, v: 0x00a1d6, ease: { kind: 'linear' } },
-    { id: uid('K'), t: 3000, v: 0xfb7299, ease: { kind: 'linear' } },
+    { id: uid('K'), t: 1200, v: 0x60f2ec, ease: { kind: 'linear' } },
+    { id: uid('K'), t: 3000, v: 0xa8a0ff, ease: { kind: 'linear' } },
+    { id: uid('K'), t: 4800, v: 0xff89ab, ease: { kind: 'linear' } },
   ];
   title.outPoint = 6000;
   const sub = createLayer('text', [], 5000, {
-    props: { content: '拖动时间轴试试看', fontSize: 3, position: [50, 58] },
+    props: { content: '双击文字编辑   ·   空格播放', fontSize: 2.8, bold: 0, textShadow: 0, color: 0xe0eafe, position: [50, 62] },
   });
   sub.name = 'subtitle';
   sub.outPoint = 5000;
@@ -172,27 +175,56 @@ export function createDemoProject(): Project {
 // 加载外部 JSON 时的校验与补全（含旧版单弹幕工程的迁移）
 // ---------------------------------------------------------------------------
 
+function checkedValue(value: PropValue, example: PropValue, label: string): PropValue {
+  if (Array.isArray(example)) {
+    if (Array.isArray(value) && value.length === 2 && value.every(Number.isFinite)) return [...value];
+  } else if (typeof example === 'string' && typeof value === 'string') return value;
+  else if (typeof example === 'number') {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'boolean') return Number(value);
+  }
+  throw new Error('属性值格式错误 · ' + label);
+}
+
+function checkedTime(v: unknown, fallback: number): number {
+  if (v === undefined || v === null || v === '') return fallback;
+  const n = Math.round(Number(v));
+  if (!Number.isSafeInteger(n)) throw new Error('工程时间超出范围');
+  return Math.max(0, n);
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function normalizeLayers(raw: any[], fallbackOut: number): Layer[] {
   const out: Layer[] = [];
   for (const l of raw) {
-    if (!l || typeof l !== 'object' || !(l.type in PROPS)) continue;
+    if (!l || typeof l.type !== 'string' || !Object.hasOwn(PROPS, l.type)) throw new Error('无法识别图层类型');
     const props = defaultProps(l.type);
     for (const [k, st] of Object.entries(l.props ?? {}) as [string, PropState][]) {
-      if (!props[k] || !st) continue;
+      if (!Object.hasOwn(props, k) || !st) continue;
+      const def = props[k].v;
+      if (st.keys != null && !Array.isArray(st.keys)) throw new Error('无法识别关键帧 · ' + k);
+      const keys = st.keys?.map((key) => {
+        if (!key || !Number.isSafeInteger(Math.round(key.t))) throw new Error('关键帧时间无效 · ' + k);
+        const ease = key.ease ?? { kind: 'linear' as const };
+        if (!['linear', 'hold', 'bezier', 'steps'].includes(ease.kind)
+          || (ease.kind === 'bezier' && ![ease.x1, ease.y1, ease.x2, ease.y2].every(Number.isFinite))
+          || (ease.kind === 'steps' && !(Number.isInteger(ease.n) && ease.n > 0))) throw new Error('缓动参数无效 · ' + k);
+        return { ...key, t: checkedTime(key.t, 0), ease, v: checkedValue(key.v, def, k) };
+      });
       props[k] = {
-        v: st.v ?? props[k].v,
-        keys: Array.isArray(st.keys) ? [...st.keys].sort((a, b) => a.t - b.t) : null,
+        v: checkedValue(st.v ?? def, def, k),
+        keys: keys?.length ? keys.sort((a, b) => a.t - b.t) : null,
       };
     }
+    const inPoint = checkedTime(l.inPoint, 0);
     out.push({
       id: typeof l.id === 'string' ? l.id : uid('L'),
-      name: l.name,
+      name: String(l.name ?? 'layer'),
       note: typeof l.note === 'string' ? l.note : '',
       type: l.type,
       parentId: l.parentId ?? null,
-      inPoint: Number(l.inPoint) || 0,
-      outPoint: Number(l.outPoint) || fallbackOut,
+      inPoint,
+      outPoint: Math.max(inPoint + 1, checkedTime(l.outPoint, fallbackOut) || fallbackOut),
       enabled: l.enabled !== false,
       locked: !!l.locked,
       isNull: !!l.isNull,
@@ -216,6 +248,8 @@ export function normalizeProject(raw: unknown): Project {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const r = raw as any;
   if (r.format !== 'bas-studio-project') throw new Error('不是 BAS Studio 工程文件');
+  if (r.version > 2) throw new Error('当前编辑器无法读取较新版本的工程，请使用匹配的版本打开');
+  if (!Array.isArray(r.danmakus) && !Array.isArray(r.layers)) throw new Error('缺少弹幕或图层列表');
   const base = createProject(typeof r.name === 'string' ? r.name : '未命名工程');
   const p: Project = {
     ...base,
@@ -224,36 +258,46 @@ export function normalizeProject(raw: unknown): Project {
     video: { fileName: typeof r.video?.fileName === 'string' ? r.video.fileName : null },
     danmakus: [],
   };
+  if (![p.comp.width, p.comp.height, p.comp.duration, p.comp.fps].every((v) => Number.isFinite(v) && v > 0)) {
+    throw new Error('工程的画面尺寸、时长或帧率无效');
+  }
+  if (typeof p.comp.background !== 'string') throw new Error('预览背景无效');
   if (Array.isArray(r.danmakus)) {
     for (const d of r.danmakus) {
-      if (!d || typeof d !== 'object') continue;
+      if (!d || !Array.isArray(d.layers)) throw new Error('弹幕缺少图层列表');
       p.danmakus.push({
         id: typeof d.id === 'string' ? d.id : uid('D'),
         name: typeof d.name === 'string' && d.name ? d.name : nextDanmakuName(p.danmakus),
-        start: Math.max(0, Math.round(Number(d.start) || 0)),
+        start: checkedTime(d.start, 0),
         enabled: d.enabled !== false,
         locked: !!d.locked,
-        layers: normalizeLayers(Array.isArray(d.layers) ? d.layers : [], p.comp.duration),
+        layers: normalizeLayers(d.layers, p.comp.duration),
       });
     }
   } else if (Array.isArray(r.layers) && r.layers.length) {
     // 旧版工程：整个工程是一条弹幕，出现时间存在 video.offset
-    p.danmakus.push(createDanmaku('弹幕1', Number(r.video?.offset) || 0, normalizeLayers(r.layers, p.comp.duration)));
+    p.danmakus.push(createDanmaku('弹幕1', checkedTime(r.video?.offset, 0), normalizeLayers(r.layers, p.comp.duration)));
   }
-  // 图层 id 在整个工程里唯一（复制粘贴/迁移时可能撞上）
+  // 时间轴使用同一套展开状态，弹幕、图层、关键帧的 id 都要唯一。
   const seen = new Set<string>();
   for (const d of p.danmakus) {
+    if (!d.id || seen.has(d.id)) d.id = uid('D');
+    seen.add(d.id);
     for (const l of d.layers) {
-      if (seen.has(l.id)) {
+      if (!l.id || seen.has(l.id)) {
         const old = l.id;
         l.id = uid('L');
         for (const c of d.layers) if (c.parentId === old && c !== l) c.parentId = l.id;
       }
       seen.add(l.id);
+      for (const st of Object.values(l.props)) for (const k of st.keys ?? []) {
+        if (typeof k.id !== 'string' || !k.id || seen.has(k.id)) k.id = uid('K');
+        seen.add(k.id);
+      }
     }
   }
   // 时间轴至少要放得下所有弹幕
-  const end = Math.max(0, ...p.danmakus.map((d) => d.start + danmakuLength(d)));
+  const end = p.danmakus.reduce((m, d) => Math.max(m, d.start + danmakuLength(d)), 0);
   if (end > p.comp.duration) p.comp.duration = Math.ceil(end / 1000) * 1000;
   return p;
 }

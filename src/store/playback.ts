@@ -2,7 +2,7 @@
  * 播放时钟（时间轴时间 = 视频时间）。加载了参考视频且时间落在视频范围内时以视频为准
  * （声音不会被反复拉扯），否则用 performance.now()。
  */
-import { getState, setState } from './store';
+import { getState, setState, useStudio } from './store';
 
 let video: HTMLVideoElement | null = null;
 let raf = 0;
@@ -13,6 +13,14 @@ let usingVideo = false;
 export function registerVideo(el: HTMLVideoElement | null) {
   video = el;
 }
+
+// 项目切换和撤销也可能停止播放。
+useStudio.subscribe((s, prev) => {
+  if (prev.playing && !s.playing) {
+    cancelAnimationFrame(raf);
+    video?.pause();
+  }
+});
 
 function videoUsable(t: number) {
   const s = getState();
@@ -44,7 +52,8 @@ function startClock(t: number) {
 function frame() {
   const s = getState();
   if (!s.playing) return;
-  const dur = s.project.comp.duration;
+  const dur = s.range?.end ?? s.project.comp.duration;
+  const start = s.range?.start ?? 0;
   let t: number;
   if (usingVideo && video && !video.paused && !video.ended && !video.seeking) {
     t = video.currentTime * 1000;
@@ -60,10 +69,10 @@ function frame() {
       t0 = performance.now();
     }
   }
-  if (t >= dur) {
+  if (t < start || t >= dur) {
     if (s.loop) {
-      setState({ time: 0 });
-      startClock(0);
+      setState({ time: start });
+      startClock(start);
       raf = requestAnimationFrame(frame);
       return;
     }
@@ -79,7 +88,8 @@ export function play() {
   const s = getState();
   if (s.playing) return;
   let t = s.time;
-  if (t >= s.project.comp.duration - 1) t = 0;
+  const start = s.range?.start ?? 0;
+  if (t < start || t >= (s.range?.end ?? s.project.comp.duration) - 1) t = start;
   setState({ playing: true, time: t });
   startClock(t);
   cancelAnimationFrame(raf);
@@ -100,6 +110,8 @@ export function togglePlay() {
 
 /** 播放中跳转时间（例如拖动时间指针） */
 export function seekWhilePlaying(t: number) {
+  const range = getState().range;
+  if (range && (t < range.start || t >= range.end)) pause();
   setState({ time: t });
-  startClock(t);
+  if (getState().playing) startClock(t);
 }
